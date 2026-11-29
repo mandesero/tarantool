@@ -1560,6 +1560,11 @@ g_func_yield.test_func_yields_on_replace = function(cg)
         end)
         f:set_joinable(true)
         fiber.yield()
+        -- The inserting statement still owns the story after a reader exits.
+        box.begin()
+        s:get{1}
+        box.rollback()
+        box.internal.memtx_tx_gc(1000)
         box.begin()
         s:get{1}
         _G.ch:put(true)

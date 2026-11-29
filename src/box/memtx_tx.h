@@ -276,6 +276,10 @@ memtx_tx_prepare_finalize(struct txn *txn)
 void
 memtx_tx_history_commit_stmt(struct txn_stmt *stmt);
 
+/** Whether this exact tuple version exists in the confirmed state. */
+bool
+memtx_tx_tuple_is_confirmed(struct tuple *tuple);
+
 /** Helper of memtx_tx_index_entry_clarify. */
 struct tuple *
 memtx_tx_index_entry_clarify_slow(struct txn *txn, struct space *space,

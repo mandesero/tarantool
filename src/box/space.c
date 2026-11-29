@@ -154,11 +154,15 @@ void
 space_fill_index_map(struct space *space)
 {
 	uint32_t index_count = 0;
+	space->first_vector_index = 0;
 	for (uint32_t j = 0; j <= space->index_id_max; j++) {
 		struct index *index = space->index_map[j];
 		if (index) {
 			assert(index_count < space->index_count);
 			index->dense_id = index_count;
+			if (index->def->type == VECTOR &&
+			    space->first_vector_index == 0)
+				space->first_vector_index = index_count;
 			space->index[index_count++] = index;
 		}
 	}

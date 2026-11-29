@@ -214,6 +214,8 @@ struct space {
 	 * of non-nil members of the index[] array.
 	 */
 	uint32_t index_count;
+	/** First VECTOR index in the dense array, or zero if absent. */
+	uint32_t first_vector_index;
 	/**
 	 * There may be gaps index ids, i.e. index 0 and 2 may exist,
 	 * while index 1 is not defined. This member stores the

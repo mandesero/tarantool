@@ -198,6 +198,8 @@ struct memtx_story {
 	 * the story is the only reason why @a tuple cannot be deleted.
 	 */
 	bool tuple_is_retained;
+	/** Held across the physical updates of an inserting statement. */
+	bool is_inserting;
 	/** Total memory overhead of this story. */
 	size_t size;
 	/** Story links for each index respectively. */
@@ -1424,6 +1426,7 @@ memtx_tx_story_new(struct space *space, struct tuple *tuple)
 	struct memtx_tx_stats *stats = &txm.story_stats[story->status];
 	story->size = pool->objsize;
 	story->tuple_is_retained = false;
+	story->is_inserting = false;
 	story->index_count = index_count;
 	story->add_stmt = NULL;
 	story->add_psn = 0;
@@ -1523,6 +1526,21 @@ memtx_tx_story_get(struct tuple *tuple)
 	if (story->del_stmt != NULL)
 		assert(story->del_psn == story->del_stmt->txn->psn);
 	return story;
+}
+
+bool
+memtx_tx_tuple_is_confirmed(struct tuple *tuple)
+{
+	if (!tuple_has_flag(tuple, TUPLE_IS_DIRTY))
+		return true;
+	struct memtx_story *story = memtx_tx_story_get(tuple);
+	/*
+	 * At the latest confirmed revision a pending addition is invisible,
+	 * and a deletion takes effect when its statement is unlinked. A
+	 * rolled-back addition is marked with MEMTX_TX_ROLLBACKED_PSN.
+	 */
+	return story->add_stmt == NULL &&
+	       (story->del_psn == 0 || story->del_stmt != NULL);
 }
 
 /**
@@ -1981,6 +1999,13 @@ memtx_tx_story_gc_step()
 		rlist_entry(txm.traverse_all_stories, struct memtx_story,
 			    in_all_stories);
 	txm.traverse_all_stories = txm.traverse_all_stories->next;
+	/*
+	 * A functional index may yield after the tuple enters the primary
+	 * index but before the statement acquires its story. Readers may
+	 * come and go during that interval.
+	 */
+	if (story->is_inserting)
+		return;
 	if (story->del_psn != 0 || story->del_stmt != NULL) {
 		/*
 		 * A deleted story may have only the links touched by reads or
@@ -2700,6 +2725,8 @@ memtx_tx_history_add_insert_stmt(struct txn_stmt *stmt,
 		return -1;
 	}
 
+	add_story->is_inserting = false;
+
 	/* Create next story in the primary index if necessary. */
 	struct memtx_index_replace_result *pk_result =
 		rlist_first_entry(&direct_results[0],
@@ -2931,7 +2958,7 @@ memtx_tx_add_stmt(struct space *space, struct tuple *old_tuple,
 	 * Create story to make `new_tuple` dirty during replace.
 	 */
 	if (use_mvcc)
-		memtx_tx_story_new(space, new_tuple);
+		memtx_tx_story_new(space, new_tuple)->is_inserting = true;
 
 	/*
 	 * Update primary index.
@@ -2968,7 +2995,7 @@ memtx_tx_add_stmt(struct space *space, struct tuple *old_tuple,
 		struct index *index = space->index[i];
 		if (index->def->type == VECTOR)
 			memtx_vector_index_set_replace_source(
-				index, primary_replaced);
+				index, primary_replaced, use_mvcc);
 		if (memtx_index_replace(index,
 					use_mvcc ? NULL : primary_replaced,
 					new_tuple,
@@ -3706,6 +3733,22 @@ memtx_tx_prepare_finalize_slow(struct txn *txn)
 	memtx_tx_clear_txn_read_lists(txn);
 }
 
+/** Refresh only VECTOR admission; retained versions stay in the graph. */
+static inline void
+memtx_tx_vector_set_confirmed(struct memtx_story *story, bool confirmed)
+{
+	struct space *space = story->space;
+	uint32_t first = space->first_vector_index;
+	if (first == 0)
+		return;
+	for (uint32_t i = first; i < space->index_count; ++i) {
+		struct index *index = space->index[i];
+		if (index->def->type == VECTOR)
+			memtx_vector_index_set_confirmed(index, story->tuple,
+							 confirmed);
+	}
+}
+
 void
 memtx_tx_history_commit_stmt(struct txn_stmt *stmt)
 {
@@ -3713,6 +3756,7 @@ memtx_tx_history_commit_stmt(struct txn_stmt *stmt)
 		assert(stmt->add_story->add_stmt == stmt);
 		memtx_space_update_tuple_stat(stmt->space, NULL,
 					      stmt->add_story->tuple);
+		memtx_tx_vector_set_confirmed(stmt->add_story, true);
 		memtx_tx_story_unlink_added_by(stmt->add_story, stmt);
 	}
 	for (struct memtx_del_story_link *link = stmt->del_stories;
@@ -3720,6 +3764,7 @@ memtx_tx_history_commit_stmt(struct txn_stmt *stmt)
 		assert(link->story->del_stmt == stmt);
 		memtx_space_update_tuple_stat(stmt->space,
 					      link->story->tuple, NULL);
+		memtx_tx_vector_set_confirmed(link->story, false);
 		memtx_tx_story_unlink_deleted_by(link->story, stmt);
 	}
 	memtx_tx_story_gc();
@@ -4086,6 +4131,13 @@ memtx_tx_invalidate_space(struct space *space, struct txn *ddl_owner)
 				struct index *index = link->in_index;
 				if (index == NULL)
 					continue;
+
+				/*
+				 * DDL can move this index to the new space
+				 * before the old stories are discarded.
+				 */
+				if (index->def->type == VECTOR)
+					memtx_vector_index_clear_cache(index);
 
 				/* Mark as not in index. */
 				link->in_index = NULL;

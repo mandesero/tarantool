@@ -69,7 +69,17 @@ memtx_vector_compare_candidates(const struct ann_candidate *a,
 
 /** Provide the primary-key predecessor without changing MVCC index links. */
 void
-memtx_vector_index_set_replace_source(struct index *index, struct tuple *tuple);
+memtx_vector_index_set_replace_source(struct index *index, struct tuple *tuple,
+				      bool unconfirmed);
+
+/** Publish confirmation of a tuple addition or deletion to new readers. */
+void
+memtx_vector_index_set_confirmed(struct index *index, struct tuple *tuple,
+				 bool confirmed);
+
+/** Discard the admission map when DDL discards the index's MVCC history. */
+void
+memtx_vector_index_clear_cache(struct index *index);
 
 /** Retire a binding after memtx releases its dependent readers. */
 void

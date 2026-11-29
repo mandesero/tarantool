@@ -35,6 +35,8 @@
 #include <cfenv>
 #include <cmath>
 
+struct vector_search_page;
+
 /** A memtx secondary index backed by one ANN graph. */
 struct memtx_vector_index {
 	/** Generic index interface. */
@@ -71,6 +73,8 @@ struct memtx_vector_index {
 	struct fiber *gc_fiber;
 	/** Primary-index replacement used only during the next DML call. */
 	struct tuple *replace_source;
+	/** The next DML call stages a new, unconfirmed MVCC tuple. */
+	bool replace_unconfirmed;
 	/** Completed maintenance passes. */
 	uint64_t rebuilds;
 	/** Failed maintenance passes. */
@@ -85,6 +89,22 @@ struct memtx_vector_index {
 	uint64_t generation;
 	/** Cumulative local search requests. */
 	uint64_t search_requests;
+	/** Cumulative searches dispatched to the worker pool. */
+	uint64_t search_parallel;
+	/** Root of the visibility map shared with worker searches. */
+	struct vector_search_page *search_cache;
+	/** Primary key field captured by the visibility map. */
+	uint32_t search_cache_fieldno;
+	/** Whether the initial capture completed, even for an empty index. */
+	bool search_cache_ready;
+	/** Whether an incremental update failed and disabled the map. */
+	bool search_cache_disabled;
+	/** Physical MVCC inserts whose statement has not finished yet. */
+	uint32_t search_pending_inserts;
+	/** Eligible reads since the last attempt to initialize the map. */
+	unsigned search_cache_reads;
+	/** Cumulative initial visibility captures. */
+	uint64_t search_cache_builds;
 	/** Cumulative failed local search requests. */
 	uint64_t search_errors;
 	/** Cumulative request-deadline expirations. */
@@ -194,6 +214,8 @@ struct vector_binding {
 	struct vector_group *group;
 	/** Whether this version participates in visibility checks. */
 	bool live;
+	/** Visible to autocommit readers independently of older read views. */
+	bool confirmed;
 };
 
 /** DML and rollback can omit either side of a tuple replacement. */
@@ -226,19 +248,34 @@ vector_group_set_live(struct memtx_vector_index *index,
 					group->live_count != 0);
 }
 
-/** A retired version cannot hide another version sharing its embedding. */
+/** Refresh one group after changing its bindings. */
 static void
-vector_binding_set_live(struct memtx_vector_index *index,
-			struct vector_binding *binding, bool live)
+vector_search_update(struct memtx_vector_index *index,
+		     const struct vector_group *group, bool removed);
+
+/** A retired version cannot hide another version sharing its embedding. */
+static bool
+vector_binding_change_live(struct memtx_vector_index *index,
+			   struct vector_binding *binding, bool live)
 {
 	if (binding->live == live)
-		return;
+		return false;
 	binding->live = live;
 	if (live)
 		++binding->group->live_count;
 	else
 		--binding->group->live_count;
 	vector_group_set_live(index, binding->group);
+	return true;
+}
+
+/** Publish the updated binding state to future searches. */
+static void
+vector_binding_set_live(struct memtx_vector_index *index,
+			struct vector_binding *binding, bool live)
+{
+	if (vector_binding_change_live(index, binding, live))
+		vector_search_update(index, binding->group, false);
 }
 
 /** Background maintenance holds the index until private cleanup completes. */
@@ -344,25 +381,13 @@ vector_visible_tuple(struct vector_index_filter_ctx *filter, uint64_t label)
 	return NULL;
 }
 
-/** Apply visibility and the optional unsigned-field predicate. */
+/** Test the unsigned membership set used during HNSW admission. */
 static bool
-vector_index_filter(uint64_t label, const struct ann_vector *vector, void *ctx)
+vector_index_field_matches(const struct vector_index_filter_ctx *filter,
+			   const char *field)
 {
-	(void)vector;
-	struct vector_index_filter_ctx *filter =
-		(struct vector_index_filter_ctx *)ctx;
-	struct tuple *tuple = vector_visible_tuple(filter, label);
-	if (tuple == NULL) {
-		++filter->index->filtered_candidates;
+	if (field == NULL || mp_typeof(*field) != MP_UINT)
 		return false;
-	}
-	if (filter->fieldno == 0)
-		return true;
-	const char *field = tuple_field(tuple, filter->fieldno - 1);
-	if (field == NULL || mp_typeof(*field) != MP_UINT) {
-		++filter->index->filtered_candidates;
-		return false;
-	}
 	uint64_t value = mp_decode_uint(&field);
 	uint32_t lo = 0, hi = filter->value_count;
 	while (lo < hi) {
@@ -372,10 +397,23 @@ vector_index_filter(uint64_t label, const struct ann_vector *vector, void *ctx)
 		else
 			hi = mid;
 	}
-	bool accepted = lo < filter->value_count &&
-			filter->values[lo] == value;
-	if (!accepted)
-		++filter->index->filtered_candidates;
+	return lo < filter->value_count && filter->values[lo] == value;
+}
+
+/** Apply visibility and the optional unsigned-field predicate. */
+static bool
+vector_index_filter(uint64_t label, const struct ann_vector *vector, void *ctx)
+{
+	(void)vector;
+	struct vector_index_filter_ctx *filter =
+		(struct vector_index_filter_ctx *)ctx;
+	struct tuple *tuple = vector_visible_tuple(filter, label);
+	bool accepted = tuple != NULL;
+	if (accepted && filter->fieldno != 0) {
+		const char *field = tuple_field(tuple, filter->fieldno - 1);
+		accepted = vector_index_field_matches(filter, field);
+	}
+	filter->index->filtered_candidates += !accepted;
 	return accepted;
 }
 
@@ -517,6 +555,705 @@ memtx_vector_compare_candidates(const struct ann_candidate *a,
 			     (struct key_def *)key_def);
 }
 
+/** Visibility and primary key frozen on TX for one indexed embedding. */
+struct vector_search_entry {
+	/** Distinguishes a reclaimed graph node from a reused label. */
+	const struct ann_vector *vector;
+	/** Visible version, if any. Its lifetime is pinned on TX. */
+	struct tuple *tuple;
+	/** Immutable MessagePack array for unsigned field filters. */
+	const char *data;
+	/** Primary key used by ordered HNSW admission. */
+	uint64_t key;
+	/** Number of bindings the synchronous predicate would examine. */
+	uint32_t work;
+	/** Whether this version needs a pin in addition to the graph. */
+	bool extra_ref;
+};
+
+/** Each level consumes six bits of the zero-based graph label. */
+enum {
+	VECTOR_SEARCH_RADIX_BITS = 6,
+	VECTOR_SEARCH_RADIX_SIZE = 1 << VECTOR_SEARCH_RADIX_BITS,
+	VECTOR_SEARCH_RADIX_MASK = VECTOR_SEARCH_RADIX_SIZE - 1,
+};
+
+/** A worker pins the root; TX copies shared pages before changing them. */
+struct vector_search_page {
+	/** References from a parent, the index, or a pinned reader. TX only. */
+	uint32_t refs;
+	/** Distance to a leaf. */
+	uint8_t level;
+};
+
+/** Children of a non-leaf visibility page. */
+struct vector_search_branch {
+	/** Common page header. */
+	struct vector_search_page page;
+	/** Child at each radix digit. */
+	struct vector_search_page *children[VECTOR_SEARCH_RADIX_SIZE];
+};
+
+/** Visibility for a contiguous range of graph labels. */
+struct vector_search_leaf {
+	/** Common page header. */
+	struct vector_search_page page;
+	/** Entries in label order. */
+	struct vector_search_entry entries[VECTOR_SEARCH_RADIX_SIZE];
+};
+
+/** Number of bytes charged for a visibility page. */
+static size_t
+vector_search_page_size(unsigned level)
+{
+	return level == 0 ? sizeof(struct vector_search_leaf) :
+			    sizeof(struct vector_search_branch);
+}
+
+/** The graph pins coordinate owners; leaves pin any other visible tuples. */
+static void
+vector_search_page_unref(struct ann_memory *memory,
+			 struct vector_search_page *page)
+{
+	if (page == NULL || --page->refs != 0)
+		return;
+	if (page->level == 0) {
+		auto *leaf = (struct vector_search_leaf *)page;
+		for (const auto &entry : leaf->entries) {
+			if (entry.extra_ref)
+				tuple_unref(entry.tuple);
+		}
+	} else {
+		auto *branch = (struct vector_search_branch *)page;
+		for (auto *child : branch->children)
+			vector_search_page_unref(memory, child);
+	}
+	memory->free(memory->ctx, page, vector_search_page_size(page->level));
+}
+
+/** Allocate an empty page or take independent ownership of its contents. */
+static struct vector_search_page *
+vector_search_page_new(struct ann_memory *memory, unsigned level,
+		       const struct vector_search_page *source)
+{
+	ERROR_INJECT(ERRINJ_VECTOR_SEARCH_CACHE_OOM, { return NULL; });
+	size_t size = vector_search_page_size(level);
+	auto *page = (struct vector_search_page *)
+		memory->alloc(memory->ctx, size);
+	if (page == NULL)
+		return NULL;
+	if (source == NULL) {
+		memset(page, 0, size);
+	} else {
+		memcpy(page, source, size);
+		if (level == 0) {
+			auto *leaf = (struct vector_search_leaf *)page;
+			for (const auto &entry : leaf->entries) {
+				if (entry.extra_ref)
+					tuple_ref(entry.tuple);
+			}
+		} else {
+			auto *branch = (struct vector_search_branch *)page;
+			for (auto *child : branch->children) {
+				if (child != NULL)
+					++child->refs;
+			}
+		}
+	}
+	page->refs = 1;
+	page->level = level;
+	return page;
+}
+
+/** Test the root's coverage without overflowing at the largest label. */
+static bool
+vector_search_page_covers(unsigned level, uint32_t label)
+{
+	unsigned width = (level + 1) * VECTOR_SEARCH_RADIX_BITS;
+	return ((uint64_t)label >> width) == 0;
+}
+
+/** Find the child covering this label within its parent. */
+static unsigned
+vector_search_digit(unsigned level, uint32_t label)
+{
+	return (label >> (level * VECTOR_SEARCH_RADIX_BITS)) &
+	       VECTOR_SEARCH_RADIX_MASK;
+}
+
+/** Copy only the shared path leading to the entry being changed. */
+static bool
+vector_search_map_set(struct ann_memory *memory,
+		      struct vector_search_page **root, uint32_t label,
+		      const struct vector_search_entry &value)
+{
+	unsigned level = *root == NULL ? 0 : (*root)->level;
+	for (; !vector_search_page_covers(level, label); ++level) {
+		if (*root == NULL)
+			continue;
+		struct vector_search_page *parent =
+			vector_search_page_new(memory, level + 1, NULL);
+		if (parent == NULL)
+			return false;
+		((struct vector_search_branch *)parent)->children[0] = *root;
+		*root = parent;
+	}
+	struct vector_search_page **slot = root;
+	for (;; --level) {
+		if (*slot == NULL || (*slot)->refs > 1) {
+			struct vector_search_page *page =
+				vector_search_page_new(memory, level, *slot);
+			if (page == NULL)
+				return false;
+			vector_search_page_unref(memory, *slot);
+			*slot = page;
+		}
+		unsigned digit = vector_search_digit(level, label);
+		if (level == 0) {
+			auto *leaf = (struct vector_search_leaf *)*slot;
+			auto *entry = &leaf->entries[digit];
+			if (value.extra_ref)
+				tuple_ref(value.tuple);
+			if (entry->extra_ref)
+				tuple_unref(entry->tuple);
+			*entry = value;
+			return true;
+		}
+		slot = &((struct vector_search_branch *)*slot)->children[digit];
+	}
+}
+
+/** Capture admission and the work up to the first visible binding. */
+static bool
+vector_search_capture(const struct vector_group *group, uint32_t fieldno,
+		      struct vector_search_entry *entry, uint32_t *visits,
+		      uint64_t deadline)
+{
+	/*
+	 * On the initial capture, include bindings behind the visible one.
+	 * An unpublished index may have missed their commit notifications.
+	 */
+	bool initialize = visits != NULL && memtx_tx_manager_use_mvcc_engine;
+	entry->vector = group->vector;
+	struct vector_binding *binding;
+	rlist_foreach_entry(binding, &group->versions, link) {
+		if (visits != NULL && (++*visits & 1023) == 0 &&
+		    vector_index_now_ns(NULL) >= deadline)
+			return false;
+		if (initialize) {
+			binding->confirmed =
+				memtx_tx_tuple_is_confirmed(binding->tuple);
+			if (entry->tuple != NULL)
+				continue;
+		}
+		++entry->work;
+		if (!binding->live || !binding->confirmed)
+			continue;
+		struct tuple *tuple = binding->tuple;
+		const char *field = tuple_field(tuple, fieldno);
+		if (field == NULL || mp_typeof(*field) != MP_UINT)
+			return false;
+		entry->tuple = tuple;
+		entry->data = tuple_data(tuple);
+		entry->key = mp_decode_uint(&field);
+		entry->extra_ref = tuple != ann_vector_owner(group->vector);
+		if (!initialize)
+			break;
+	}
+	return true;
+}
+
+/** Release the index's reference while keeping any worker roots alive. */
+static void
+vector_search_cache_reset(struct memtx_vector_index *index)
+{
+	vector_search_page_unref(&index->groups.memory, index->search_cache);
+	index->search_cache = NULL;
+	index->search_cache_ready = false;
+	index->search_cache_disabled = false;
+	index->search_cache_reads = 0;
+}
+
+static void
+vector_search_update(struct memtx_vector_index *index,
+		     const struct vector_group *group, bool removed)
+{
+	if (!index->search_cache_ready)
+		return;
+	struct vector_search_entry entry = {};
+	uint32_t fieldno = index->search_cache_fieldno;
+	if ((removed || vector_search_capture(group, fieldno, &entry,
+					      NULL, 0)) &&
+	    vector_search_map_set(&index->groups.memory, &index->search_cache,
+				  group->label - 1, entry))
+		return;
+	/*
+	 * The cache is optional. Writes and undo must be able to finish even
+	 * if the worker map cannot be updated. Existing pins keep their root.
+	 */
+	vector_search_cache_reset(index);
+	index->search_cache_disabled = true;
+}
+
+/** Capture the index once, then maintain it incrementally on TX. */
+static bool
+vector_search_cache_build(struct memtx_vector_index *index, uint64_t deadline)
+{
+	uint32_t visits = 0;
+	for (uint32_t i = 0; i < index->groups.count; ++i) {
+		if ((i & 1023) == 0 && vector_index_now_ns(NULL) >= deadline)
+			goto fail;
+		struct vector_group *group =
+			vector_group_get(index, (uint64_t)i + 1);
+		if (group == NULL)
+			continue;
+		struct vector_search_entry entry = {};
+		if (!vector_search_capture(group, index->search_cache_fieldno,
+					   &entry, &visits, deadline) ||
+		    !vector_search_map_set(&index->groups.memory,
+					   &index->search_cache, i, entry))
+			goto fail;
+	}
+	index->search_cache_ready = true;
+	++index->search_cache_builds;
+	return true;
+fail:
+	vector_search_cache_reset(index);
+	return false;
+}
+
+/** A queued request can be detached before a worker borrows its job. */
+struct vector_search_request {
+	/** EIO work and completion callbacks. */
+	struct coio_task task;
+	/** Job to process, or NULL if detached before the worker started. */
+	struct vector_search_job *job;
+	/** Claimed atomically by either the worker or the waiting TX. */
+	bool claimed;
+};
+
+/** Inputs, results and pins remain valid after the requester stops waiting. */
+struct vector_search_job {
+	/** EIO request before submission and while pending. */
+	struct vector_search_request *request;
+	/** Waiting TX fiber, or NULL if cleanup was handed off. */
+	struct fiber *fiber;
+	/** Queue of completed jobs relinquished by their requester. */
+	struct rlist in_gc;
+	/** Allocation size including the trailing buffers. */
+	size_t size;
+	/** Graph root pinned together with visibility on TX. */
+	struct memtx_vector_snapshot *view;
+	/** Frozen admission data. */
+	struct vector_search_page *cache;
+	/** Canonical query coordinates. */
+	const float *query;
+	/** Worker-private options. */
+	struct ann_search_opts opts;
+	/** Work and time budget for the pinned graph. */
+	struct ann_search_control control;
+	/** Predicate used for worker admission. */
+	struct ann_filter predicate;
+	/** Search width and stable result ordering. */
+	struct ann_hnsw_search_opts algorithm;
+	/** Worker traversal counters. */
+	struct ann_search_stats stats;
+	/** Worker result buffer. */
+	struct ann_candidate *out;
+	/** Number of rows written to the result buffer. */
+	uint32_t count;
+	/** Optional field membership in the trailing buffer. */
+	struct vector_index_filter_ctx filter;
+	/** Failure from checking a frozen binding. */
+	enum ann_status filter_status;
+	/** Rejections by the frozen predicate. */
+	uint64_t filtered;
+	/** Caller rounding mode and floating-point controls at dispatch. */
+	fenv_t environment;
+	/** Worker traversal status. */
+	enum ann_status status;
+	/** Cancellation written on TX and polled by the worker. */
+	bool cancelled;
+	/** Completion observed only by TX. */
+	bool done;
+};
+
+/** A reclaimed row can still route searches through the frozen graph. */
+static const struct vector_search_entry *
+vector_search_entry(const struct vector_search_job *job, uint64_t label,
+		    const struct ann_vector *vector)
+{
+	assert(label != 0 && label <= UINT32_MAX);
+	const struct vector_search_page *page = job->cache;
+	uint32_t offset = label - 1;
+	if (page == NULL || !vector_search_page_covers(page->level, offset))
+		return NULL;
+	while (page->level != 0) {
+		auto *branch = (const struct vector_search_branch *)page;
+		unsigned digit = vector_search_digit(page->level, offset);
+		page = branch->children[digit];
+		if (page == NULL)
+			return NULL;
+	}
+	auto *leaf = (const struct vector_search_leaf *)page;
+	const auto *entry = &leaf->entries[offset & VECTOR_SEARCH_RADIX_MASK];
+	return entry->vector == vector ? entry : NULL;
+}
+
+/** Debit the same binding visits as live admission and materialization. */
+static struct tuple *
+vector_search_visible(struct vector_search_job *job,
+		      const struct vector_search_entry *entry)
+{
+	assert(entry != NULL);
+	for (uint32_t i = 0; i < entry->work; ++i) {
+		job->filter_status = ann_search_control_step(job->opts.control);
+		if (job->filter_status != ANN_OK)
+			return NULL;
+	}
+	return entry->tuple;
+}
+
+/** Visibility participates in HNSW admission and stopping. */
+static bool
+vector_search_filter(uint64_t label, const struct ann_vector *vector, void *arg)
+{
+	auto *job = (struct vector_search_job *)arg;
+	const auto *entry = vector_search_entry(job, label, vector);
+	if (entry == NULL)
+		return false;
+	bool accepted = vector_search_visible(job, entry) != NULL;
+	if (accepted && job->filter.fieldno != 0) {
+		const char *field = entry->data;
+		uint32_t fields = mp_decode_array(&field);
+		uint32_t fieldno = job->filter.fieldno;
+		if (fieldno > fields) {
+			field = NULL;
+		} else {
+			for (uint32_t i = 1; i < fieldno; ++i)
+				mp_next(&field);
+		}
+		accepted = vector_index_field_matches(&job->filter, field);
+	}
+	job->filtered += !accepted;
+	return accepted;
+}
+
+/** Use the primary key copied on TX for distance ties. */
+static int
+vector_search_compare(const struct ann_candidate *left,
+		      const struct ann_candidate *right, void *arg)
+{
+	auto *job = (struct vector_search_job *)arg;
+	uint64_t a = vector_search_entry(job, left->label, left->vector)->key;
+	uint64_t b = vector_search_entry(job, right->label, right->vector)->key;
+	return (a > b) - (a < b);
+}
+
+static bool
+vector_search_cancelled(void *arg)
+{
+	auto *job = (struct vector_search_job *)arg;
+	return __atomic_load_n(&job->cancelled, __ATOMIC_RELAXED);
+}
+
+/** Give the worker private accounting against the shared quota. */
+static int
+vector_search_worker(struct coio_task *task)
+{
+	auto *request = container_of(task, struct vector_search_request, task);
+	if (__atomic_exchange_n(&request->claimed, true, __ATOMIC_ACQ_REL))
+		return 0;
+	struct vector_search_job *job = request->job;
+	fenv_t previous;
+	if (fegetenv(&previous) != 0 || fesetenv(&job->environment) != 0) {
+		job->status = ANN_INVALID;
+		return 0;
+	}
+	struct ann_quota_memory scratch;
+	ann_quota_memory_create(&scratch, job->view->memory.quota);
+	struct ann_memory memory = ann_quota_memory_bind_worker(&scratch);
+	job->opts.memory = &memory;
+	job->status = job->view->index->ops->search(job->view->backend,
+		job->query, &job->opts, job->out, &job->count);
+	assert(scratch.blocks == 0);
+	if (fesetenv(&previous) != 0)
+		job->status = ANN_INVALID;
+	return 0;
+}
+
+/** Bound queued graph pins even when readers arrive faster than the pool. */
+static unsigned vector_search_inflight;
+
+/** Detached requests that can no longer access graph or tuple data. */
+static unsigned vector_search_queued;
+
+/** Completed detached searches with snapshots to release in a TX fiber. */
+static RLIST_HEAD(vector_search_gc_jobs);
+
+/** Snapshot destruction can yield while reclaiming a retired generation. */
+static struct fiber *vector_search_gc_fiber;
+
+/** Release the index only after the last access to its quota and stats. */
+static void
+vector_search_job_delete(struct vector_search_job *job)
+{
+	if (job == NULL)
+		return;
+	free(job->request);
+	struct memtx_vector_snapshot *view = job->view;
+	vector_search_page_unref(&view->index->groups.memory, job->cache);
+	struct ann_memory memory = ann_quota_memory_bind(&view->memory);
+	memory.free(memory.ctx, job, job->size);
+	memtx_vector_snapshot_delete(view);
+}
+
+/** Drain detached jobs before the engine shuts down. */
+static int
+vector_search_gc_f(va_list ap)
+{
+	(void)ap;
+	for (;;) {
+		while (!rlist_empty(&vector_search_gc_jobs)) {
+			auto *job = rlist_shift_entry(&vector_search_gc_jobs,
+						      struct vector_search_job,
+						      in_gc);
+			vector_search_job_delete(job);
+			--vector_search_inflight;
+		}
+		if (fiber_is_cancelled() && vector_search_inflight == 0)
+			break;
+		fiber_yield();
+	}
+	vector_search_gc_fiber = NULL;
+	return 0;
+}
+
+/** Summarize the work completed by HNSW. */
+static void
+vector_search_account(struct memtx_vector_index *index,
+		      const struct ann_search_stats *stats)
+{
+	index->visited_candidates += stats->computed_distances;
+	index->expanded_nodes += stats->expanded_nodes;
+	index->search_restarts += stats->restarts;
+}
+
+/** Release the queue slot after the worker stops referencing the job. */
+static int
+vector_search_done(struct coio_task *task)
+{
+	auto *request = container_of(task, struct vector_search_request, task);
+	struct vector_search_job *job = request->job;
+	coio_task_destroy(task);
+	free(request);
+	if (job == NULL) {
+		--vector_search_queued;
+		return 0;
+	}
+	job->request = NULL;
+	struct memtx_vector_index *index = job->view->index;
+	vector_search_account(index, &job->stats);
+	index->filtered_candidates += job->filtered;
+	job->done = true;
+	if (job->fiber == NULL) {
+		index->search_work += job->control.work_done;
+		rlist_add_tail_entry(&vector_search_gc_jobs, job, in_gc);
+		fiber_wakeup(vector_search_gc_fiber);
+	} else {
+		--vector_search_inflight;
+		fiber_wakeup(job->fiber);
+		if (cord()->is_shutdown)
+			fiber_wakeup(vector_search_gc_fiber);
+	}
+	return 0;
+}
+
+/** Capture graph and visibility together without yielding on TX. */
+static struct vector_search_job *
+vector_search_pin(struct vector_index_filter_ctx *filter,
+		  const struct ann_search_opts *opts, const float *query)
+{
+	struct memtx_vector_index *index = filter->index;
+	/* An index that never assigned a slot has no graph to traverse. */
+	if (index->groups.count == 0)
+		return NULL;
+	/*
+	 * A later functional index may yield before memtx has linked the
+	 * new tuple's story. Keep the live reader's semantics during DML.
+	 */
+	if (index->search_pending_inserts != 0)
+		return NULL;
+	unsigned workers = cfg_geti("worker_pool_threads");
+	unsigned inflight = vector_search_inflight + vector_search_queued;
+	if (filter->txn != NULL || workers < 2 ||
+	    inflight / 2 >= workers || cord()->is_shutdown ||
+	    (memtx_tx_manager_use_mvcc_engine &&
+	     space_is_system(filter->space) &&
+	     !rlist_empty(&filter->space->memtx_stories)))
+		return NULL;
+	const struct key_def *key = filter->space->index[0]->def->key_def;
+	const struct key_part *part = key->parts;
+	fenv_t environment;
+	if (key->part_count != 1 || key->for_func_index || part->path != NULL ||
+	    part->type != FIELD_TYPE_UNSIGNED || key_part_is_nullable(part) ||
+	    part->sort_order == SORT_ORDER_DESC ||
+	    fegetenv(&environment) != 0)
+		return NULL;
+	if (index->search_cache_fieldno != part->fieldno) {
+		vector_search_cache_reset(index);
+		index->search_cache_fieldno = part->fieldno;
+	}
+	if (index->search_cache_disabled)
+		return NULL;
+	if (!index->search_cache_ready) {
+		/* Amortize capture on read-heavy indexes. */
+		if (++index->search_cache_reads < 16)
+			return NULL;
+		index->search_cache_reads = 0;
+		if (!vector_search_cache_build(index,
+					       filter->control->deadline_ns))
+			return NULL;
+	}
+	if (vector_search_gc_fiber == NULL) {
+		vector_search_gc_fiber =
+			fiber_new_system("vector.sgc", vector_search_gc_f);
+		if (vector_search_gc_fiber == NULL) {
+			diag_clear(diag_get());
+			return NULL;
+		}
+		fiber_set_managed_shutdown(vector_search_gc_fiber);
+	}
+	struct memtx_vector_snapshot *view =
+		memtx_vector_snapshot_new(&index->base);
+	if (view == NULL) {
+		diag_clear(diag_get());
+		return NULL;
+	}
+	size_t candidates =
+		opts->candidate_limit * sizeof(struct ann_candidate);
+	size_t values = filter->value_count * sizeof(*filter->values);
+	size_t query_size = opts->query_dimension * sizeof(*query);
+	size_t size = sizeof(struct vector_search_job) + candidates +
+		      values + query_size;
+	struct ann_memory memory = ann_quota_memory_bind(&view->memory);
+	auto *job = (struct vector_search_job *)memory.alloc(memory.ctx, size);
+	if (job == NULL) {
+		memtx_vector_snapshot_delete(view);
+		return NULL;
+	}
+	auto *request = (struct vector_search_request *)
+		realloc_with_free(NULL, sizeof(struct vector_search_request));
+	if (request == NULL) {
+		memory.free(memory.ctx, job, size);
+		memtx_vector_snapshot_delete(view);
+		return NULL;
+	}
+	*job = {};
+	*request = {};
+	request->job = job;
+	job->request = request;
+	job->size = size;
+	job->view = view;
+	job->cache = index->search_cache;
+	if (index->search_cache != NULL)
+		++index->search_cache->refs;
+	job->out = (struct ann_candidate *)(job + 1);
+	char *data = (char *)job->out + candidates;
+	if (values != 0)
+		memcpy(data, filter->values, values);
+	job->filter.fieldno = filter->fieldno;
+	job->filter.value_count = filter->value_count;
+	job->filter.values = (const uint64_t *)data;
+	memcpy(data + values, query, query_size);
+	job->query = (const float *)(data + values);
+	job->environment = environment;
+	job->control = *opts->control;
+	job->control.ctx = job;
+	job->control.should_stop = vector_search_cancelled;
+	job->predicate = {vector_search_filter, job};
+	job->algorithm = *(const struct ann_hnsw_search_opts *)opts->algorithm;
+	job->algorithm.compare_equal = vector_search_compare;
+	job->algorithm.compare_ctx = job;
+	job->opts = *opts;
+	job->opts.control = &job->control;
+	job->opts.filter = &job->predicate;
+	job->opts.algorithm = &job->algorithm;
+	job->opts.stats = &job->stats;
+	return job;
+}
+
+/** Cancellation takes precedence over the request deadline. */
+static enum ann_status
+vector_search_stop(const struct vector_search_job *job, uint64_t now)
+{
+	if (fiber_is_cancelled())
+		return ANN_STOPPED;
+	return now >= job->control.deadline_ns ? ANN_TIMEOUT : ANN_OK;
+}
+
+/** Return at the deadline even if the shared worker pool is congested. */
+static enum ann_status
+vector_search_dispatch(struct vector_search_job **ptr)
+{
+	struct vector_search_job *job = *ptr;
+	++vector_search_inflight;
+	++job->view->index->search_parallel;
+	ERROR_INJECT_WHILE(ERRINJ_VECTOR_SEARCH_DELAY, {
+		if (vector_search_stop(job, vector_index_now_ns(NULL)) !=
+		    ANN_OK)
+			break;
+		fiber_sleep(0.001);
+	});
+	uint64_t now = vector_index_now_ns(NULL);
+	enum ann_status stop = vector_search_stop(job, now);
+	if (stop != ANN_OK) {
+		--vector_search_inflight;
+		if (cord()->is_shutdown)
+			fiber_wakeup(vector_search_gc_fiber);
+		return stop;
+	}
+	job->fiber = fiber();
+	coio_task_create(&job->request->task, vector_search_worker,
+			 vector_search_done);
+	coio_task_post(&job->request->task);
+	for (;;) {
+		now = vector_index_now_ns(NULL);
+		stop = vector_search_stop(job, now);
+		if (job->done) {
+			job->control.should_stop = vector_index_should_stop;
+			job->control.ctx = NULL;
+			if (stop != ANN_OK)
+				return stop;
+			return job->filter_status != ANN_OK ?
+			       job->filter_status : job->status;
+		}
+		if (stop != ANN_OK) {
+			struct vector_search_request *request = job->request;
+			/*
+			 * A request left behind blocking I/O can retain its EIO
+			 * ticket alone. Shutdown only needs to wait for pins.
+			 */
+			if (!__atomic_exchange_n(&request->claimed, true,
+						 __ATOMIC_ACQ_REL)) {
+				request->job = NULL;
+				job->request = NULL;
+				++vector_search_queued;
+				--vector_search_inflight;
+				if (cord()->is_shutdown)
+					fiber_wakeup(vector_search_gc_fiber);
+				return stop;
+			}
+			job->fiber = NULL;
+			*ptr = NULL;
+			__atomic_store_n(&job->cancelled, true,
+					 __ATOMIC_RELAXED);
+			return stop;
+		}
+		fiber_yield_timeout((job->control.deadline_ns - now) / 1e9);
+	}
+}
+
 int
 memtx_vector_index_search(struct index *base,
 			  const struct memtx_vector_search_opts *request,
@@ -550,6 +1287,7 @@ memtx_vector_index_search(struct index *base,
 	struct ann_hnsw_search_opts algorithm = {};
 	struct ann_search_opts opts = {};
 	struct ann_search_stats search_stats = {};
+	struct vector_search_job *job = NULL;
 	uint32_t count = 0;
 	struct errinj *work_inj = NULL;
 	uint64_t temporary_bytes = 0;
@@ -614,8 +1352,6 @@ memtx_vector_index_search(struct index *base,
 	if (temporary_bytes > index->temporary_peak)
 		index->temporary_peak = temporary_bytes;
 	memtx_tx_track_full_scan(txn, filter_ctx.space, base);
-	candidates = xregion_alloc_array(region,
-					 struct ann_candidate, request->limit);
 	filter.accept = vector_index_filter;
 	filter.ctx = &filter_ctx;
 	control = vector_index_control();
@@ -637,13 +1373,22 @@ memtx_vector_index_search(struct index *base,
 	opts.control = &control;
 	opts.algorithm = &algorithm;
 	opts.stats = &search_stats;
-	status = index->ops->search(index->backend, query, &opts,
-					&candidates[0], &count);
-	if (filter_ctx.status != ANN_OK)
-		status = filter_ctx.status;
-	index->visited_candidates += search_stats.computed_distances;
-	index->expanded_nodes += search_stats.expanded_nodes;
-	index->search_restarts += search_stats.restarts;
+	job = vector_search_pin(&filter_ctx, &opts, query);
+	if (job != NULL) {
+		status = vector_search_dispatch(&job);
+		if (job != NULL) {
+			candidates = job->out;
+			count = job->count;
+		}
+	} else {
+		candidates = xregion_alloc_array(region, struct ann_candidate,
+						 request->limit);
+		status = index->ops->search(index->backend, query, &opts,
+					    candidates, &count);
+		if (filter_ctx.status != ANN_OK)
+			status = filter_ctx.status;
+		vector_search_account(index, &search_stats);
+	}
 	if (status == ANN_TIMEOUT &&
 	    vector_index_check_deadline(deadline) != 0)
 		goto fail;
@@ -658,8 +1403,17 @@ memtx_vector_index_search(struct index *base,
 			goto fail;
 		if (box_check_slice() != 0)
 			goto fail;
-		struct tuple *tuple = vector_visible_tuple(
-			&filter_ctx, candidates[i].label);
+		struct tuple *tuple;
+		if (job != NULL) {
+			const auto &candidate = candidates[i];
+			const auto *entry = vector_search_entry(
+				job, candidate.label, candidate.vector);
+			tuple = vector_search_visible(job, entry);
+			filter_ctx.status = job->filter_status;
+		} else {
+			tuple = vector_visible_tuple(&filter_ctx,
+						     candidates[i].label);
+		}
 		if (tuple == NULL) {
 			vector_index_diag(filter_ctx.status, "visibility");
 			goto fail;
@@ -669,8 +1423,10 @@ memtx_vector_index_search(struct index *base,
 			distances[i] = candidates[i].distance;
 	}
 	region_truncate(region, svp);
-	index->search_work += control.work_done;
+	index->search_work += job != NULL ?
+			      job->control.work_done : control.work_done;
 	index->search_duration_ns += vector_index_now_ns(NULL) - started;
+	vector_search_job_delete(job);
 	return 0;
 fail:
 	++index->search_errors;
@@ -678,8 +1434,10 @@ fail:
 	    ER_VECTOR_TIMEOUT)
 		++index->search_timeouts;
 	region_truncate(region, svp);
-	index->search_work += control.work_done;
+	index->search_work += job != NULL ?
+			      job->control.work_done : control.work_done;
 	index->search_duration_ns += vector_index_now_ns(NULL) - started;
+	vector_search_job_delete(job);
 	return -1;
 }
 
@@ -1303,8 +2061,10 @@ vector_prepare_group(struct memtx_vector_index *index, struct tuple *tuple,
 static void
 vector_binding_publish(struct memtx_vector_index *index,
 		       struct vector_binding *binding,
-		       struct vector_group *group, struct tuple *tuple)
+		       struct vector_group *group, struct tuple *tuple,
+		       bool confirmed)
 {
+	binding->confirmed = confirmed;
 	binding->tuple = tuple;
 	binding->group = group;
 	binding->live = true;
@@ -1314,6 +2074,7 @@ vector_binding_publish(struct memtx_vector_index *index,
 	index->tuples.values[label - 1] = (uintptr_t)binding;
 	tuple_ref(tuple);
 	vector_group_set_live(index, group);
+	vector_search_update(index, group, false);
 }
 
 /** Both scalar failure and a rejected DDL batch discard unpublished groups. */
@@ -1413,16 +2174,19 @@ memtx_vector_index_build_batch(struct index *base, struct tuple **tuples,
 	}
 	for (uint32_t i = 0; i < count; ++i)
 		vector_binding_publish(index, bindings[i], groups[i],
-				       tuples[i]);
+				       tuples[i], true);
 	index->embedding_peak = MAX(index->embedding_peak,
 				    (uint64_t)index->groups.live_count);
 	return 0;
 }
 
 void
-memtx_vector_index_set_replace_source(struct index *base, struct tuple *tuple)
+memtx_vector_index_set_replace_source(struct index *base, struct tuple *tuple,
+				      bool unconfirmed)
 {
-	((struct memtx_vector_index *)base)->replace_source = tuple;
+	auto *index = (struct memtx_vector_index *)base;
+	index->replace_source = tuple;
+	index->replace_unconfirmed = unconfirmed;
 }
 
 /** Result extending a regular memtx result with rollback state. */
@@ -1443,6 +2207,8 @@ struct vector_replace_result {
 	bool existing_live;
 	/** Whether the added binding also created its embedding group. */
 	bool new_group;
+	/** The new binding counts as an incomplete physical MVCC insert. */
+	bool pending_insert;
 };
 
 /** Release a tuple binding and optionally reclaim its slot. */
@@ -1457,6 +2223,8 @@ vector_replace(struct memtx_vector_index *index, struct tuple *old_tuple,
 {
 	struct tuple *source = index->replace_source;
 	index->replace_source = NULL;
+	bool confirmed = !index->replace_unconfirmed;
+	index->replace_unconfirmed = false;
 	if (source == NULL)
 		source = old_tuple;
 	result->base.replaced = {old_tuple, HINT_NONE};
@@ -1515,8 +2283,12 @@ vector_replace(struct memtx_vector_index *index, struct tuple *old_tuple,
 		vector_binding_set_live(index, old, false);
 	if (existing != NULL)
 		vector_binding_set_live(index, existing, true);
-	if (binding != NULL)
-		vector_binding_publish(index, binding, group, new_tuple);
+	if (binding != NULL) {
+		result->pending_insert = !confirmed;
+		index->search_pending_inserts += result->pending_insert;
+		vector_binding_publish(index, binding, group, new_tuple,
+				       confirmed);
+	}
 	return 0;
 
 fail:
@@ -1556,6 +2328,7 @@ vector_replace_finish(struct memtx_vector_index *index,
 		if (result->new_group && index->builder != NULL)
 			++index->builder_inserts;
 	}
+	index->search_pending_inserts -= result->pending_insert;
 }
 
 int
@@ -1624,7 +2397,12 @@ memtx_vector_snapshot_new(struct index *base)
 {
 	auto *index = (struct memtx_vector_index *)base;
 	auto *view = (struct memtx_vector_snapshot *)
-		xcalloc(1, sizeof(struct memtx_vector_snapshot));
+		realloc_with_free(NULL, sizeof(struct memtx_vector_snapshot));
+	if (view == NULL) {
+		vector_index_diag(ANN_OUT_OF_MEMORY, "read view");
+		return NULL;
+	}
+	*view = {};
 	view->index = index;
 	view->source_memory = index->memory_owner;
 	ann_quota_memory_create(&view->memory, index->memory_owner->quota);
@@ -1810,6 +2588,9 @@ memtx_vector_index_stat(struct index *base, struct info_handler *handler)
 	info_table_end(handler);
 	info_table_begin(handler, "search");
 	info_append_int(handler, "requests", index->search_requests);
+	info_append_int(handler, "parallel", index->search_parallel);
+	info_append_int(handler, "visibility_builds",
+			index->search_cache_builds);
 	info_append_int(handler, "errors", index->search_errors);
 	info_append_int(handler, "timeouts", index->search_timeouts);
 	info_append_int(handler, "duration_ns", index->search_duration_ns);
@@ -1858,7 +2639,8 @@ vector_binding_remove(struct memtx_vector_index *index,
 	rlist_del_entry(binding, link);
 	bool last = rlist_empty(&group->versions);
 	if (!last || reclaim_graph)
-		vector_binding_set_live(index, binding, false);
+		vector_binding_change_live(index, binding, false);
+	vector_search_update(index, group, last);
 	ann_tuple_map_remove(&index->tuples, tuple);
 	struct ann_memory memory = ann_quota_memory_bind(&index->common_memory);
 	memory.free(memory.ctx, binding, sizeof(*binding));
@@ -1879,6 +2661,28 @@ vector_binding_remove(struct memtx_vector_index *index,
 }
 
 void
+memtx_vector_index_set_confirmed(struct index *base, struct tuple *tuple,
+				 bool confirmed)
+{
+	auto *index = (struct memtx_vector_index *)base;
+	if (!index->search_cache_ready)
+		return;
+	struct vector_binding *binding = vector_binding_find(index, tuple);
+	if (binding != NULL && binding->confirmed != confirmed) {
+		binding->confirmed = confirmed;
+		vector_search_update(index, binding->group, false);
+	}
+}
+
+void
+memtx_vector_index_clear_cache(struct index *base)
+{
+	auto *index = (struct memtx_vector_index *)base;
+	if (index->search_cache_ready)
+		vector_search_cache_reset(index);
+}
+
+void
 memtx_vector_index_gc_tuple(struct index *base, struct tuple *tuple)
 {
 	auto *index = (struct memtx_vector_index *)base;
@@ -1892,6 +2696,7 @@ memtx_vector_index_destroy(struct index *base)
 {
 	struct memtx_vector_index *index = (struct memtx_vector_index *)base;
 	assert(index->transient_memory == NULL && index->gc_fiber == NULL);
+	vector_search_cache_reset(index);
 	ann_quota_memory_reserve(&index->maintenance, 0);
 	index->ops->destroy(index->backend);
 	for (uint32_t i = 0; i < index->tuples.count; ++i) {
