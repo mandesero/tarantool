@@ -27,8 +27,12 @@ end)
 
 g.after_each(function(cg)
     cg.server:exec(function()
+        box.error.injection.set('ERRINJ_VECTOR_BUILD_PUBLISH_DELAY', false)
+        box.error.injection.set('ERRINJ_VECTOR_PUBLISH_COUNTDOWN', -1)
         box.error.injection.set('ERRINJ_VECTOR_REBUILD_GC_DELAY', false)
         box.error.injection.set('ERRINJ_VECTOR_REBUILD_DELAY', false)
+        box.error.injection.set('ERRINJ_VECTOR_REBUILD_PUBLISH_DELAY', false)
+        box.error.injection.set('ERRINJ_VECTOR_ALLOC', -1)
         if box.space.vector_lifecycle ~= nil then
             box.space.vector_lifecycle:drop()
         end
@@ -423,6 +427,268 @@ g.test_dml_during_yielding_index_build = function(cg)
     end)
 end
 
+g.test_create_batch_revalidates_primary_range = function(cg)
+    t.tarantool.skip_if_not_debug()
+    cg.server:exec(function()
+        local e = require('embedding').new
+        local fiber = require('fiber')
+        local s = box.space.vector_lifecycle
+        local inject = box.error.injection.set
+        s.index.vec:drop()
+        for i = 2, 128, 2 do
+            s:insert{i, e({i, 0})}
+        end
+        inject('ERRINJ_VECTOR_PUBLISH_COUNTDOWN', 0)
+        local builder = fiber.new(function()
+            s:create_index('vec', {type = 'vector', dimension = 2,
+                                   distance = 'l2', unique = false,
+                                   parts = {{2, 'embedding'}}})
+        end)
+        builder:set_joinable(true)
+        t.helpers.retrying({}, function()
+            t.assert(box.error.injection.get(
+                'ERRINJ_VECTOR_BUILD_PUBLISH_DELAY'))
+        end)
+        t.assert_equals(s.index.vec, nil)
+        s:insert{1, e({1, 0})}
+        s:replace{2, e({200, 0})}
+        s:insert{5, e({5, 0})}
+        s:delete{6}
+        s:replace{8, e({800, 0})}
+        box.begin()
+        s:delete{10}
+        box.rollback()
+        s:insert{129, e({129, 0})}
+        inject('ERRINJ_VECTOR_BUILD_PUBLISH_DELAY', false)
+        local ok, err = builder:join()
+        t.assert(ok, err)
+        local idx = s.index.vec
+        t.assert_equals(idx:len(), s:count())
+        t.assert_equals(idx:stat().versions.retained, 0)
+        for _, row in s:pairs() do
+            local opts = {limit = 1, opts = {ef_search = 128}}
+            t.assert_equals(idx:search(row[2], opts), {row})
+        end
+    end)
+end
+
+g.test_create_rechecks_range_after_reverse_planning = function(cg)
+    t.tarantool.skip_if_not_debug()
+    cg.server:exec(function()
+        local e = require('embedding').new
+        local fiber = require('fiber')
+        local s = box.space.vector_lifecycle
+        local delay = 'ERRINJ_VECTOR_BUILD_PUBLISH_DELAY'
+        s.index.vec:drop()
+        for i = 2, 128, 2 do
+            s:insert{i, e({i, 0})}
+        end
+        box.error.injection.set('ERRINJ_VECTOR_PUBLISH_COUNTDOWN', 1)
+        local builder = fiber.new(function()
+            s:create_index('vec', {type = 'vector', dimension = 2,
+                                   distance = 'l2', unique = false,
+                                   parts = {{2, 'embedding'}}})
+        end)
+        builder:set_joinable(true)
+        t.helpers.retrying({}, function()
+            t.assert(box.error.injection.get(delay))
+        end)
+        t.assert_equals(s.index.vec, nil)
+        -- All changes lie above the published cursor, so the graph root
+        -- still matches. The second primary scan must reject this range.
+        s:insert{5, e({5, 0})}
+        s:delete{6}
+        s:replace{8, e({800, 0})}
+        box.error.injection.set(delay, false)
+        local ok, err = builder:join()
+        t.assert(ok, err)
+        local idx = s.index.vec
+        t.assert_equals(idx:len(), s:count())
+        for _, row in s:pairs() do
+            t.assert_equals(idx:search(row[2], {limit = 1}), {row})
+        end
+    end)
+end
+
+g.test_queued_rebuild_can_be_cancelled = function(cg)
+    cg.server:exec(function()
+        local blocked = require('test.box.lua.with_blocked_worker_pool')
+        local e = require('embedding').new
+        local fiber = require('fiber')
+        local s = box.space.vector_lifecycle
+        local idx = s.index.vec
+        for i = 1, 96 do
+            s:insert{i, e({i, 1})}
+        end
+        local generation = idx:stat().hnsw.generation
+        blocked(function()
+            local ddl = fiber.create(function()
+                fiber.self():set_joinable(true)
+                idx:rebuild()
+            end)
+            t.assert(idx:stat().maintenance.running)
+            ddl:cancel()
+            local ok, err = ddl:join(1)
+            t.assert_not(ok)
+            t.assert_equals(err.type, 'FiberIsCancelled')
+        end)
+        t.assert_equals(idx:stat().hnsw.generation, generation)
+        t.assert_not(idx:stat().maintenance.running)
+        t.assert_equals(idx:search({96, 1}, {limit = 1})[1][1], 96)
+        idx:rebuild()
+        t.assert_gt(idx:stat().hnsw.generation, generation)
+    end)
+end
+
+g.test_batch_publish_uses_resumed_fiber_slice = function(cg)
+    t.tarantool.skip_if_not_debug()
+    cg.server:exec(function()
+        local e = require('embedding').new
+        local fiber = require('fiber')
+        local s = box.space.vector_lifecycle
+        local inject = box.error.injection.set
+        local opts = {type = 'vector', dimension = 2, distance = 'l2',
+                      unique = false, parts = {{2, 'embedding'}}}
+        s.index.vec:drop()
+        s:insert{1, e({1, 0})}
+        s:insert{2, e({2, 0})}
+        s:insert{3, e({3, 0})}
+
+        local function check(operation, injection)
+            local slice = 0.5
+            inject('ERRINJ_VECTOR_PUBLISH_COUNTDOWN', 0)
+            local builder = fiber.new(function()
+                fiber.self():set_max_slice(slice)
+                operation()
+            end)
+            builder:set_joinable(true)
+            t.helpers.retrying({}, function()
+                t.assert(box.error.injection.get(injection))
+            end)
+            fiber.sleep(slice + 0.01)
+            inject(injection, false)
+            local ok, err = builder:join()
+            t.assert(ok, tostring(err))
+        end
+
+        check(function() s:create_index('vec', opts) end,
+              'ERRINJ_VECTOR_BUILD_PUBLISH_DELAY')
+        local idx = s.index.vec
+        local generation = idx:stat().hnsw.generation
+        check(function() idx:rebuild() end,
+              'ERRINJ_VECTOR_REBUILD_PUBLISH_DELAY')
+        t.assert_not_equals(idx:stat().hnsw.generation, generation)
+        t.assert_equals(idx:len(), s:count())
+        t.assert_equals(idx:search({2, 0}, {limit = 1}), {s:get{2}})
+    end)
+end
+
+g.test_create_batch_composite_pk = function(cg)
+    cg.server:exec(function()
+        local e = require('embedding').new
+        local s = box.schema.space.create('vector_composite_build')
+        s:create_index('pk', {parts = {{field = 1, type = 'string'},
+                                      {field = 2, type = 'unsigned'}}})
+        for i = 1, 65 do
+            s:insert{tostring(i % 3), i, e({i, 0})}
+        end
+        local idx = s:create_index('vec', {
+            type = 'vector', dimension = 2, distance = 'l2', unique = false,
+            parts = {{3, 'embedding'}},
+        })
+        t.assert_equals(idx:len(), s:count())
+        for _, row in s:pairs() do
+            t.assert_equals(idx:search(row[3], {limit = 1}), {row})
+        end
+        s:drop()
+    end)
+end
+
+g.test_create_batch_prepublication_errors = function(cg)
+    t.tarantool.skip_if_not_debug()
+    cg.server:exec(function()
+        local e = require('embedding').new
+        local fiber = require('fiber')
+        local s = box.space.vector_lifecycle
+        local inject = box.error.injection.set
+        local opts = {type = 'vector', dimension = 2, distance = 'l2',
+                      unique = false,
+                      parts = {{2, 'embedding'}}}
+        s.index.vec:drop()
+        for i = 1, 64 do
+            s:insert{i, e({i, 0})}
+        end
+        for _, action in ipairs({'oom', 'cancel', 'invalid'}) do
+            inject('ERRINJ_VECTOR_PUBLISH_COUNTDOWN', 0)
+            local builder = fiber.new(function()
+                s:create_index('vec', opts)
+            end)
+            builder:set_joinable(true)
+            t.helpers.retrying({}, function()
+                t.assert(box.error.injection.get(
+                    'ERRINJ_VECTOR_BUILD_PUBLISH_DELAY'))
+            end)
+            if action == 'oom' then
+                inject('ERRINJ_VECTOR_ALLOC', 0)
+            elseif action == 'cancel' then
+                builder:cancel()
+            else
+                s:replace{5, e({5, 0, 0})}
+            end
+            inject('ERRINJ_VECTOR_BUILD_PUBLISH_DELAY', false)
+            local ok, err = builder:join()
+            inject('ERRINJ_VECTOR_ALLOC', -1)
+            t.assert_not(ok)
+            if action == 'invalid' then
+                t.assert_equals(err.code, box.error.VECTOR_INVALID)
+                s:replace{5, e({5, 0})}
+            else
+                local expected = action == 'oom' and 'OutOfMemory' or
+                                 'FiberIsCancelled'
+                t.assert_equals(err.type, expected)
+            end
+            t.assert_equals(s.index.vec, nil)
+            t.assert_equals(s:count(), 64)
+        end
+        local idx = s:create_index('vec', opts)
+        t.assert_equals(idx:len(), 64)
+        t.assert_equals(idx:search({5, 0}, {limit = 1}), {{5, e({5, 0})}})
+    end)
+end
+
+g.test_create_batch_rolls_back_with_older_writer = function(cg)
+    t.tarantool.skip_if_not_debug()
+    cg.server:exec(function()
+        local e = require('embedding').new
+        local fiber = require('fiber')
+        local inject = box.error.injection.set
+        local s = box.space.vector_lifecycle
+        local opts = {type = 'vector', dimension = 2, distance = 'l2',
+                      unique = false, parts = {{2, 'embedding'}}}
+        s.index.vec:drop()
+        for i = 1, 64 do s:insert{i, e({i, 0})} end
+        inject('ERRINJ_WAL_DELAY', true)
+        local writer = fiber.create(function() s:replace{1, e({1000, 0})} end)
+        writer:set_joinable(true)
+        inject('ERRINJ_VECTOR_BUILD_PUBLISH_DELAY', true)
+        local builder = fiber.create(function() s:create_index('vec', opts) end)
+        builder:set_joinable(true)
+        inject('ERRINJ_WAL_WRITE', true)
+        inject('ERRINJ_WAL_DELAY', false)
+        local written, write_err = writer:join()
+        inject('ERRINJ_WAL_WRITE', false)
+        inject('ERRINJ_VECTOR_BUILD_PUBLISH_DELAY', false)
+        local built, build_err = builder:join()
+        t.assert_not(written)
+        t.assert_equals(write_err.code, box.error.WAL_IO)
+        t.assert_not(built)
+        t.assert_equals(build_err.code, box.error.TRANSACTION_CONFLICT)
+        t.assert_equals(s.index.vec, nil)
+        local idx = s:create_index('vec', opts)
+        t.assert_equals(idx:search({1, 0}, {limit = 1}), {{1, e({1, 0})}})
+    end)
+end
+
 g.test_create_aborts_after_older_wal_rollback = function(cg)
     t.tarantool.skip_if_not_debug()
     cg.server:exec(function()
@@ -555,6 +821,77 @@ g.test_failed_truncate_preserves_index = function(cg)
     end)
 end
 
+
+local function check_rebuild_batch_publication(cg, reverse)
+    t.tarantool.skip_if_not_debug()
+    cg.server:exec(function(at_reverse)
+        local embedding = require('embedding')
+        local fiber = require('fiber')
+        local s = box.space.vector_lifecycle
+        local idx = s.index.vec
+        local injection = 'ERRINJ_VECTOR_REBUILD_PUBLISH_DELAY'
+        for i = 1, 96 do
+            s:insert{i, embedding.new({i, 0})}
+        end
+        local rv = box.read_view.open()
+        local generation = idx:stat().hnsw.generation
+        for _, action in ipairs({'oom', 'cancel', 'dml'}) do
+            box.error.injection.set('ERRINJ_VECTOR_PUBLISH_COUNTDOWN',
+                                    at_reverse and 1 or 0)
+            local builder = fiber.new(function() idx:rebuild() end)
+            builder:set_joinable(true)
+            t.helpers.retrying({}, function()
+                t.assert(box.error.injection.get(injection))
+                t.assert_equals(idx:stat().maintenance.running, true)
+            end)
+            if action == 'oom' then
+                box.error.injection.set('ERRINJ_VECTOR_ALLOC', 0)
+            elseif action == 'cancel' then
+                builder:cancel()
+            else
+                s:replace{1, embedding.new({1000, 0})}
+                s:delete{2}
+                s:insert{97, embedding.new({2000, 0})}
+                box.begin()
+                s:replace{3, embedding.new({3000, 0})}
+                box.rollback()
+            end
+            box.error.injection.set(injection, false)
+            local ok, err = builder:join()
+            box.error.injection.set('ERRINJ_VECTOR_ALLOC', -1)
+            if action == 'dml' then
+                t.assert(ok, tostring(err))
+                t.assert_not_equals(idx:stat().hnsw.generation, generation)
+                t.assert_equals(idx:search({1000, 0}, {limit = 1})[1][1], 1)
+                t.assert_equals(idx:search({2000, 0}, {limit = 1})[1][1], 97)
+                t.assert_equals(idx:search({3, 0}, {limit = 1})[1][1], 3)
+                t.assert_equals(s:get{2}, nil)
+            else
+                t.assert_equals(ok, false)
+                t.assert_equals(err.type, action == 'oom' and 'OutOfMemory' or
+                                'FiberIsCancelled')
+                t.assert_equals(idx:stat().hnsw.generation, generation)
+                t.assert_equals(idx:len(), 96)
+            end
+            t.assert_equals(idx:stat().memory.transient, 0)
+            rv:with(function()
+                local frozen = rv.space.vector_lifecycle.index.vec
+                local tuples = frozen:select({{2, 0}},
+                                             {iterator = 'neighbor', limit = 1})
+                t.assert_equals(tuples[1][1], 2)
+            end)
+        end
+        rv:close()
+    end, {reverse})
+end
+
+g.test_rebuild_batch_publication = function(cg)
+    check_rebuild_batch_publication(cg, false)
+end
+
+g.test_rebuild_reverse_batch_publication = function(cg)
+    check_rebuild_batch_publication(cg, true)
+end
 
 g.test_rebuild_yields_and_accounts_generations = function(cg)
     t.tarantool.skip_if_not_debug()

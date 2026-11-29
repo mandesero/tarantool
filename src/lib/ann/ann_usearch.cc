@@ -354,6 +354,8 @@ struct ann_usearch_metric {
 	const struct ann_config &config;
 	/** Cumulative work and cancellation for the whole operation. */
 	struct ann_usearch_control &state;
+	/** Both operands are stored vectors validated before construction. */
+	bool constructing = false;
 	/** Query of the current scoring round. */
 	struct ann_coordinate_ref query = {};
 	/** Exact distances waiting for USearch to drain the round. */
@@ -389,19 +391,38 @@ struct ann_usearch_metric {
 	{
 		if (count == distances.size() || state.status != ANN_OK)
 			return usearch::metric_staging_t::refused_k;
+		struct ann_search_control *control = state.control;
+		/*
+		 * USearch polls before scoring each graph member and before
+		 * publishing a write. Charge a bounded distance in one
+		 * step. A partial budget still goes through the numeric
+		 * kernel so it reports the exact amount of work consumed.
+		 */
+		if (constructing && config.dimension <= 256 &&
+		    control != nullptr && config.dimension <=
+		    control->work_limit - control->work_done) {
+			control->work_done += config.dimension;
+			control = nullptr;
+		}
 		if (config.metric == ANN_COSINE) {
 			/* Both search and construction validate first. */
 			bool packed = !ANN_COORDINATES_NATIVE_LE &&
 				      ann_vector_is_borrowed(value.vector);
 			state.status = ann_distance_cosine_validated(
 				query.data, query.packed, value.data, packed,
-				config.dimension, state.control,
+				config.dimension, control,
 				&distances[count]);
+		} else if (config.metric == ANN_L2 && constructing) {
+			bool packed = !ANN_COORDINATES_NATIVE_LE &&
+				      ann_vector_is_borrowed(value.vector);
+			state.status = ann_distance_l2_validated(
+				query.data, query.packed, value.data, packed,
+				config.dimension, control, &distances[count]);
 		} else {
 			state.status = ann_distance_raw(
 				query.data, query.packed, value.data,
 				ann_vector_is_borrowed(value.vector),
-				config.dimension, config.metric, state.control,
+				config.dimension, config.metric, control,
 				&distances[count]);
 		}
 		if (state.status != ANN_OK)
@@ -618,6 +639,19 @@ ann_usearch_reserve(struct ann_backend *backend, uint32_t capacity)
 	return ANN_OK;
 }
 
+/** Shared vectors can store unaligned little-endian tuple coordinates. */
+static enum ann_status
+ann_usearch_validate(const struct ann_backend *backend, const void *vector,
+		     uint32_t dimension, bool packed)
+{
+	if (dimension != backend->config.dimension)
+		return ANN_INVALID;
+	enum ann_metric metric = backend->config.metric;
+	return packed ? ann_vector_validate_le(vector, dimension, metric) :
+	       ann_vector_validate_f32(static_cast<const float *>(vector),
+				       dimension, metric);
+}
+
 /** Reserve publication metadata and retain the input vector. */
 static enum ann_status
 ann_usearch_prepare_impl(struct ann_backend *backend,
@@ -637,14 +671,10 @@ ann_usearch_prepare_impl(struct ann_backend *backend,
 	if (kind == ANN_INSERT) {
 		if (slot >= 0)
 			return ANN_EXISTS;
-		enum ann_status valid = shared != nullptr &&
-			ann_vector_is_borrowed(shared) ?
-			ann_vector_validate_le(vector, dimension,
-					       backend->config.metric) :
-			ann_vector_validate_f32(
-				(const float *)vector, dimension,
-				backend->config.metric);
-		if (dimension != backend->config.dimension || valid != ANN_OK)
+		bool packed = shared != nullptr &&
+			      ann_vector_is_borrowed(shared);
+		if (ann_usearch_validate(backend, vector, dimension, packed) !=
+		    ANN_OK)
 			return ANN_INVALID;
 		if (backend->reclaim_count == 0 &&
 		    backend->graph->size() == AnnGraph::missing_k)
@@ -763,7 +793,7 @@ ann_usearch_apply(struct ann_change *change,
 
 	auto savepoint = backend->graph->snapshot();
 	AnnUsearchValue value(change->vector);
-	struct ann_usearch_metric metric = {backend->config, state};
+	struct ann_usearch_metric metric = {backend->config, state, true};
 	AnnGraph::traversal_context_t scratch(
 		0, AnnGraphAllocator{backend->memory, nullptr});
 	/*
@@ -1095,11 +1125,205 @@ ann_usearch_stat(const struct ann_backend *backend,
 			   out->vector_bytes;
 }
 
+/** Input and output for planning appends against one pinned graph. */
+struct ann_usearch_build_batch {
+	/** Read-only configuration for every lane. */
+	const struct ann_config &config;
+	/** Root pinned on the writer until all lanes have finished. */
+	const AnnGraph::snapshot_t &base;
+	/** Positions are planned independently and appended in input order. */
+	std::span<AnnGraph::append_t> append;
+	/** Consecutive output slices, one per position. */
+	uint32_t *neighbors;
+	/** Maximum neighbor count per position. */
+	uint32_t connectivity;
+	/** Search width for planning links. */
+	uint32_t expansion;
+};
+
+/** Plan against the borrowed root with private metric and scratch. */
+static enum ann_status
+ann_usearch_plan_range(void *arg, uint32_t begin, uint32_t end,
+		       const struct ann_memory *memory,
+		       struct ann_search_control *control)
+{
+	auto &batch = *static_cast<struct ann_usearch_build_batch *>(arg);
+	struct ann_usearch_control state = {control};
+	struct ann_usearch_metric metric = {batch.config, state, true};
+	AnnGraph::traversal_context_t scratch(
+		0, AnnGraphAllocator{*memory, nullptr});
+	AnnGraph::operation_t options{
+		batch.expansion, {ann_usearch_control::poll, &state},
+	};
+	/* Keep topology independent of the executor's partitioning. */
+	using random_t = decltype(scratch.random_generator);
+	for (uint32_t i = begin; i < end; ++i) {
+		scratch.random_generator = random_t {0};
+		std::span<uint32_t> neighbors(
+			batch.neighbors + (size_t)i * batch.connectivity,
+			batch.connectivity);
+		auto &item = batch.append[i];
+		auto result = AnnGraph::plan_append(
+			batch.base, *item.value, batch.append.first(i),
+			neighbors, metric, scratch, options);
+		if (result.status != status_t::success_k)
+			return ann_usearch_status(result.status, state);
+		item.neighbors = neighbors.first(result.value);
+	}
+	return state.check(false) ? ANN_OK : state.status;
+}
+
+/** Plan reverse links against the batch's private root. */
+template<class Plan>
+struct AnnUsearchReverseRange {
+	/** Scalar and dimensional configuration shared by every lane. */
+	const struct ann_config &config;
+	/** Writes the USearch-owned output slot for one reverse target. */
+	const Plan &plan;
+
+	/** Reuse scratch and control for this lane's targets. */
+	static enum ann_status
+	run(void *arg, uint32_t begin, uint32_t end,
+	    const struct ann_memory *memory, struct ann_search_control *control)
+	{
+		auto &range = *static_cast<AnnUsearchReverseRange *>(arg);
+		struct ann_usearch_control state = {control};
+		struct ann_usearch_metric metric = {
+			range.config, state, true,
+		};
+		AnnGraph::traversal_context_t scratch(
+			0, AnnGraphAllocator{*memory, nullptr});
+		AnnGraph::cancellation_t cancel{ann_usearch_control::poll,
+						&state};
+		for (uint32_t i = begin; i < end; ++i) {
+			auto result = range.plan(i, metric, scratch, cancel);
+			if (result != status_t::success_k)
+				return ann_usearch_status(result, state);
+		}
+		return state.check(false) ? ANN_OK : state.status;
+	}
+};
+
+/** Publish graph and metadata together after validating the pinned root. */
+static enum ann_status
+ann_usearch_build_append(struct ann_backend *backend,
+			 const struct ann_build_entry *entries, uint32_t count,
+			 const struct ann_build_executor *exec,
+			 struct ann_search_control *control)
+{
+	if (count == 0 || count > ANN_BUILD_BATCH_MAX || entries == nullptr ||
+	    backend == nullptr || !backend->graph)
+		return ANN_INVALID;
+	if (backend->pending != nullptr || backend->reclaim_count != 0)
+		return ANN_BUSY;
+	std::array<AnnUsearchValue, ANN_BUILD_BATCH_MAX> values;
+	std::array<AnnGraph::append_t, ANN_BUILD_BATCH_MAX> append;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (ann_usearch_contains(backend, entries[i].label))
+			return ANN_BUSY;
+		for (uint32_t j = 0; j < i; ++j) {
+			if (entries[j].label == entries[i].label)
+				return ANN_INVALID;
+		}
+		struct ann_vector *vector = entries[i].vector;
+		if (vector == nullptr)
+			return ANN_INVALID;
+		uint32_t dim = ann_vector_dimension(vector);
+		bool packed = ann_vector_is_borrowed(vector);
+		if (ann_usearch_validate(backend, ann_vector_data(vector), dim,
+					 packed) != ANN_OK)
+			return ANN_INVALID;
+		values[i] = AnnUsearchValue(vector);
+		append[i] = {entries[i].label, &values[i], {}};
+	}
+
+	AnnGraphAllocator allocator{backend->memory, nullptr};
+	auto base = backend->graph->snapshot();
+	uint32_t connectivity = backend->options.connectivity;
+	size_t slots = (size_t)connectivity * count;
+	if (slots / count != connectivity)
+		return ANN_OUT_OF_MEMORY;
+	AnnUsearchAllocator<uint32_t> neighbor_allocator(allocator);
+	uint32_t *neighbors = neighbor_allocator.allocate(slots);
+	if (neighbors == nullptr)
+		return ANN_OUT_OF_MEMORY;
+	uint32_t expansion = std::min(backend->options.expansion_add,
+				      base.size());
+	struct ann_usearch_build_batch batch = {
+		backend->config, base, {append.data(), count}, neighbors,
+		connectivity, expansion,
+	};
+	enum ann_status status = exec != nullptr ?
+		exec->run(exec->ctx, ann_usearch_plan_range, &batch, count,
+			  control) :
+		ann_usearch_plan_range(&batch, 0, count, &backend->memory,
+				       control);
+	if (status == ANN_OK && (backend->pending != nullptr ||
+				 backend->reclaim_count != 0))
+		status = ANN_BUSY;
+	uint32_t first = backend->graph->size();
+	if (status == ANN_OK && count > UINT32_MAX - first)
+		status = ANN_INVALID;
+	if (status == ANN_OK && first + count > backend->capacity) {
+		/* Use the same growth steps as individual inserts. */
+		uint64_t capacity = std::max(backend->capacity, (uint32_t)8);
+		while (capacity < first + count)
+			capacity *= 2;
+		status = ann_usearch_reserve(
+			backend, std::min(capacity, (uint64_t)UINT32_MAX));
+	}
+	if (status == ANN_OK) {
+		struct ann_usearch_control state = {control};
+		struct ann_usearch_metric metric = {
+			backend->config, state, true,
+		};
+		AnnGraph::traversal_context_t scratch(0, allocator);
+		AnnGraph::operation_t options{
+			batch.expansion, {ann_usearch_control::poll, &state},
+		};
+		auto execute = [&](size_t groups, const auto &plan) noexcept {
+			/* One group per distinct uint32_t target. */
+			assert(groups <= UINT32_MAX);
+			AnnUsearchReverseRange range{backend->config, plan};
+			state.status = exec->run_reverse(exec->ctx,
+				decltype(range)::run, &range, groups, control);
+			if (state.status == ANN_OK &&
+			    (backend->pending != nullptr ||
+			     backend->reclaim_count != 0))
+				state.status = ANN_BUSY;
+			return state.status == ANN_OK ?
+				status_t::success_k : status_t::cancelled_k;
+		};
+		auto &graph = *backend->graph;
+		auto result = exec != nullptr && exec->run_reverse != nullptr ?
+			graph.append_batch(base, batch.append, metric, scratch,
+					   options, execute) :
+			graph.append_batch(base, batch.append, metric, scratch,
+					   options);
+		status = result == status_t::contended_k ? ANN_BUSY :
+			 ann_usearch_status(result, state);
+	}
+	neighbor_allocator.deallocate(neighbors, slots);
+	if (status != ANN_OK)
+		return status;
+
+	for (uint32_t i = 0; i < count; ++i) {
+		uint32_t slot = first + i;
+		uint64_t label = entries[i].label;
+		backend->entries[slot] = {label, true, false};
+		ann_usearch_lookup_insert(backend->lookup,
+					  backend->lookup_capacity,
+					  label, slot);
+	}
+	backend->live_count += count;
+	return ANN_OK;
+}
+
 extern "C" const struct ann_backend_ops ann_usearch_ops = {
 	"usearch", ann_usearch_create, ann_usearch_destroy,
 	ann_usearch_reserve, ann_usearch_prepare, ann_usearch_prepare_shared,
 	ann_usearch_contains, ann_usearch_reclaimable, ann_usearch_apply,
 	ann_usearch_rollback, ann_usearch_finish, ann_usearch_set_live,
 	ann_usearch_is_live, ann_usearch_reclaim, ann_usearch_search,
-	ann_usearch_stat, ann_usearch_snapshot,
+	ann_usearch_stat, ann_usearch_snapshot, ann_usearch_build_append,
 };

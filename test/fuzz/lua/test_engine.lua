@@ -1944,6 +1944,7 @@ local errinj_blacklist = {
     ERRINJ_VECTOR_ALLOC = true,
     ERRINJ_VECTOR_REBUILD_DELAY = true,
     ERRINJ_VECTOR_REBUILD_GC_DELAY = true,
+    ERRINJ_VECTOR_REVERSE_PUBLISH_COUNTDOWN = true,
     ERRINJ_VECTOR_WORK_LIMIT = true,
 
     -- These injections were added after the initial audit and are not

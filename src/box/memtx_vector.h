@@ -85,6 +85,20 @@ void
 memtx_vector_index_replace_finish(struct index *index, struct rlist *results,
 				  bool rollback);
 
+/** Maximum number of primary tuples held by one online build batch. */
+enum { MEMTX_VECTOR_BUILD_BATCH_MAX = 32 };
+
+/**
+ * Append a sorted range to an unpublished index. The caller pins the input
+ * tuples and supplies a TX callback to validate the range after the wait.
+ * Returns 0 after publication, 1 for a stale range, and -1 on error.
+ * The callback returns the same status codes and runs before publication.
+ */
+int
+memtx_vector_index_build_batch(struct index *index, struct tuple **tuples,
+			       uint32_t count, int (*validate)(void *),
+			       void *validate_arg);
+
 /** Replace the graph and tuple-label generation after a successful replay. */
 int
 memtx_vector_index_rebuild(struct index *index);

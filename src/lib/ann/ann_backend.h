@@ -149,6 +149,44 @@ struct ann_backend_stats {
 	uint32_t graph_layers;
 };
 
+/** One append to a private build generation. */
+struct ann_build_entry {
+	/** Storage-layer label, absent from the target generation. */
+	uint64_t label;
+	/** Immutable coordinates retained by the batch across yields. */
+	struct ann_vector *vector;
+};
+
+/** Plan a disjoint range with worker-private scratch and operation control. */
+typedef enum ann_status
+(*ann_build_range_f)(void *task, uint32_t begin, uint32_t end,
+		     const struct ann_memory *scratch,
+		     struct ann_search_control *control);
+
+/**
+ * Run disjoint ranges and drain every task before returning. May yield.
+ * An error keeps the batch unpublished. ANN_BUSY signals stale input.
+ */
+typedef enum ann_status
+(*ann_build_run_f)(void *ctx, ann_build_range_f plan, void *task,
+		   uint32_t count, struct ann_search_control *control);
+
+/** Executor supplied by the build owner. */
+struct ann_build_executor {
+	/** Owner state, including any guards for the input versions. */
+	void *ctx;
+	/** Plan input positions, up to ANN_BUILD_BATCH_MAX. */
+	ann_build_run_f run;
+	/**
+	 * Plan distinct reverse-link targets, up to the graph's slot count.
+	 * NULL keeps reverse-link selection on the writer.
+	 */
+	ann_build_run_f run_reverse;
+};
+
+/** Upper bound on the number of entries planned against the same root. */
+enum { ANN_BUILD_BATCH_MAX = 32 };
+
 /**
  * Single-writer backend contract. Labels identify immutable coordinates.
  * Prepare takes a private copy or a reference and leaves the label invisible.
@@ -231,6 +269,16 @@ struct ann_backend_ops {
 	enum ann_status (*snapshot)(struct ann_backend *backend,
 				    const struct ann_memory *memory,
 				    struct ann_backend **out);
+	/**
+	 * Append a batch atomically to a private generation. The executor may
+	 * yield during planning. A competing write may cause ANN_BUSY. No yield
+	 * or allocation follows publication. NULL means use individual writes.
+	 */
+	enum ann_status (*build_append)(struct ann_backend *backend,
+					const struct ann_build_entry *entries,
+					uint32_t count,
+					const struct ann_build_executor *exec,
+					struct ann_search_control *control);
 };
 
 /** Find the compiled implementation of an algorithm; Flat is test-only. */

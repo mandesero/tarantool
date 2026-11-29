@@ -1542,6 +1542,183 @@ memtx_build_on_replace(struct trigger *trigger, void *event)
 	return 0;
 }
 
+/** Validate the source tuple against the format installed by DDL. */
+static int
+memtx_build_validate_tuple(struct index *index, struct tuple_format *format,
+			   struct tuple *tuple)
+{
+	struct key_def *key_def = index->def->key_def;
+	if (!tuple_format_is_compatible_with_key_def(tuple_format(tuple),
+						     key_def))
+		return -1;
+	return memtx_tuple_validate(format, tuple);
+}
+
+/** Build inputs pinned across the worker wait, in primary-key order. */
+struct memtx_vector_build_scan {
+	/** Published prefix and any errors from its DML trigger. */
+	struct memtx_ddl_state *ddl;
+	/** The primary index must still be current after a yield. */
+	struct index_weak_ref primary;
+	/** Tuple versions in the next range beyond the published cursor. */
+	struct tuple *tuples[MEMTX_VECTOR_BUILD_BATCH_MAX];
+	/** Number of pinned tuple versions. */
+	uint32_t count;
+};
+
+/** Keep the original diagnostics from DML and DDL transaction conflicts. */
+static int
+memtx_vector_build_check(struct memtx_vector_build_scan *scan)
+{
+	struct memtx_ddl_state *state = scan->ddl;
+	if (fiber_is_cancelled()) {
+		diag_set(FiberIsCancelled);
+		return -1;
+	}
+	if (state->rc != 0) {
+		diag_move(&state->diag, diag_get());
+		return -1;
+	}
+	if (state->vector_guard.rolled_back) {
+		diag_set(ClientError, ER_TRANSACTION_CONFLICT);
+		return -1;
+	}
+	return txn_check_can_continue(in_txn());
+}
+
+/** Scan from the published cursor so phantoms invalidate a planned range. */
+static int
+memtx_vector_build_scan(struct memtx_vector_build_scan *scan, uint32_t limit,
+			bool verify)
+{
+	struct memtx_ddl_state *ddl = scan->ddl;
+	struct index *pk = index_weak_ref_get_index(&scan->primary);
+	if (pk == NULL) {
+		diag_set(ClientError, ER_MODIFY_INDEX, ddl->index->def->name,
+			 ddl->index->def->space_name,
+			 "Primary index replaced during VECTOR build");
+		return -1;
+	}
+	struct region *region = &fiber()->gc;
+	size_t svp = region_used(region);
+	const char *key = NULL;
+	uint32_t part_count = 0;
+	int rc = -1;
+	if (ddl->cursor != NULL) {
+		key = tuple_extract_key(ddl->cursor, ddl->cmp_def,
+					MULTIKEY_NONE, NULL);
+		if (key == NULL)
+			goto out;
+		part_count = mp_decode_array(&key);
+	}
+	struct iterator *it = index_create_iterator(
+		pk, part_count == 0 ? ITER_ALL : ITER_GT, key, part_count);
+	if (it == NULL)
+		goto out;
+	for (uint32_t i = 0; i < limit; ++i) {
+		struct tuple *tuple;
+		rc = iterator_next_internal(it, &tuple);
+		if (rc != 0)
+			break;
+		if (verify) {
+			if (tuple != scan->tuples[i]) {
+				rc = 1;
+				break;
+			}
+		} else {
+			if (tuple == NULL)
+				break;
+			tuple_ref(tuple);
+			scan->tuples[scan->count++] = tuple;
+		}
+	}
+	iterator_delete(it);
+out:
+	region_truncate(region, svp);
+	return rc;
+}
+
+/** Validate every tuple version and gap through the last planned key. */
+static int
+memtx_vector_build_verify(void *arg)
+{
+	struct memtx_vector_build_scan *scan = arg;
+	if (memtx_vector_build_check(scan) != 0)
+		return -1;
+	return memtx_vector_build_scan(scan, scan->count, true);
+}
+
+/** Fill one range, with a non-yielding retry if the workers' input is stale. */
+static int
+memtx_vector_build_range(struct memtx_vector_build_scan *scan, bool parallel)
+{
+	struct memtx_ddl_state *ddl = scan->ddl;
+	for (uint32_t i = 0; i < scan->count; ++i) {
+		if (memtx_build_validate_tuple(ddl->index, ddl->format,
+					       scan->tuples[i]) != 0)
+			return -1;
+	}
+	if (parallel && scan->count > 1) {
+		return memtx_vector_index_build_batch(
+			ddl->index, scan->tuples, scan->count,
+			memtx_vector_build_verify, scan);
+	}
+	for (uint32_t i = 0; i < scan->count; ++i) {
+		if (memtx_index_replace(ddl->index, NULL, scan->tuples[i],
+					DUP_INSERT, NULL) != 0)
+			return -1;
+		ERROR_INJECT_DOUBLE(ERRINJ_BUILD_INDEX_TIMEOUT, inj->dparam > 0,
+				    thread_sleep(inj->dparam));
+	}
+	return 0;
+}
+
+/** Keep the DML cursor at the last published key until each batch succeeds. */
+static int
+memtx_space_build_vector_index(struct index *pk, struct memtx_ddl_state *ddl)
+{
+	struct memtx_vector_build_scan scan = {
+		.ddl = ddl,
+	};
+	index_weak_ref_create(&scan.primary, pk);
+	ddl->cursor = NULL;
+	bool parallel = false;
+	int64_t yield_deadline = clock_monotonic64() + 1000000;
+	int rc;
+	while ((rc = memtx_vector_build_check(&scan)) == 0) {
+		/* Seed the cursor before the first yield to the DML trigger. */
+		bool has_cursor = ddl->cursor != NULL;
+		uint32_t limit = has_cursor ? MEMTX_VECTOR_BUILD_BATCH_MAX : 1;
+		ERROR_INJECT_DOUBLE(ERRINJ_BUILD_INDEX_TIMEOUT, inj->dparam > 0,
+				    limit = 1);
+		rc = memtx_vector_build_scan(&scan, limit, false);
+		if (rc == 0 && scan.count != 0)
+			rc = memtx_vector_build_range(&scan, parallel);
+		if (rc == 0 && scan.count != 0) {
+			if (ddl->cursor != NULL)
+				tuple_unref(ddl->cursor);
+			ddl->cursor = scan.tuples[scan.count - 1];
+			tuple_ref(ddl->cursor);
+		}
+		for (uint32_t i = 0; i < scan.count; ++i)
+			tuple_unref(scan.tuples[i]);
+		if (rc < 0 || scan.count == 0)
+			break;
+		scan.count = 0;
+		parallel = rc == 0;
+		if (!parallel)
+			continue;
+		if (has_cursor && clock_monotonic64() >= yield_deadline) {
+			fiber_sleep(0);
+			yield_deadline = clock_monotonic64() + 1000000;
+		}
+		ERROR_INJECT_YIELD(ERRINJ_BUILD_INDEX_DELAY);
+	}
+	if (ddl->cursor != NULL)
+		tuple_unref(ddl->cursor);
+	return rc;
+}
+
 static int
 memtx_space_build_index(struct space *src_space, struct index *new_index,
 			struct tuple_format *new_format,
@@ -1575,10 +1752,6 @@ memtx_space_build_index(struct space *src_space, struct index *new_index,
 	if (txn_check_singlestatement(txn, "index build") != 0)
 		return -1;
 
-	/* Now deal with any kind of add index during normal operation. */
-	struct iterator *it = index_create_iterator(pk, ITER_ALL, NULL, 0);
-	if (it == NULL)
-		return -1;
 	/*
 	 * If we insert a tuple during index being built, new tuple will or
 	 * will not be inserted in index depending on result of lexicographical
@@ -1591,16 +1764,22 @@ memtx_space_build_index(struct space *src_space, struct index *new_index,
 	inj = errinj(ERRINJ_BUILD_INDEX_DISABLE_YIELD, ERRINJ_BOOL);
 	if (inj != NULL && inj->bparam == true)
 		can_yield = false;
-	if (new_index->def->type == VECTOR && !can_yield) {
+	bool is_vector = new_index->def->type == VECTOR;
+	if (is_vector && !can_yield) {
 		diag_set(ClientError, ER_VECTOR_UNSUPPORTED);
-		iterator_delete(it);
 		return -1;
 	}
 
 	struct memtx_engine *memtx = (struct memtx_engine *)src_space->engine;
+	bool vector_online = is_vector && memtx->state == MEMTX_OK;
+	struct iterator *it = NULL;
+	if (!vector_online) {
+		it = index_create_iterator(pk, ITER_ALL, NULL, 0);
+		if (it == NULL)
+			return -1;
+	}
 	struct memtx_ddl_state state;
 	struct trigger on_replace;
-	bool is_vector = new_index->def->type == VECTOR;
 	/*
 	 * Create trigger and initialize ddl state
 	 * if build in background is enabled.
@@ -1634,31 +1813,16 @@ memtx_space_build_index(struct space *src_space, struct index *new_index,
 			trigger_add(&src_space->on_replace, &on_replace);
 	}
 
-	/*
-	 * The index has to be built tuple by tuple, since
-	 * there is no guarantee that all tuples satisfy
-	 * new index' constraints. If any tuple can not be
-	 * added to the index (insufficient number of fields,
-	 * etc., the build is aborted.
-	 */
-	/* Build the new index. */
 	int rc;
+	if (vector_online) {
+		rc = memtx_space_build_vector_index(pk, &state);
+		goto finish;
+	}
 	struct tuple *tuple;
 	size_t count = 0;
-	int64_t vector_yield_deadline = clock_monotonic64() + 1000000;
 	while ((rc = iterator_next_internal(it, &tuple)) == 0 &&
 	       tuple != NULL) {
-		struct key_def *key_def = new_index->def->key_def;
-		if (!tuple_format_is_compatible_with_key_def(tuple_format(tuple),
-							     key_def)) {
-			rc = -1;
-			break;
-		}
-		/*
-		 * Check that the tuple is OK according to the
-		 * new format.
-		 */
-		rc = memtx_tuple_validate(new_format, tuple);
+		rc = memtx_build_validate_tuple(new_index, new_format, tuple);
 		if (rc != 0)
 			break;
 		/*
@@ -1689,13 +1853,9 @@ memtx_space_build_index(struct space *src_space, struct index *new_index,
 		 */
 		state.cursor = tuple;
 		tuple_ref(state.cursor);
-		bool must_yield = new_index->def->type == VECTOR ?
-			clock_monotonic64() >= vector_yield_deadline :
-			++count % MEMTX_DDL_YIELD_LOOPS == 0;
-		if (must_yield && memtx->state == MEMTX_OK) {
+		if (++count % MEMTX_DDL_YIELD_LOOPS == 0 &&
+		    memtx->state == MEMTX_OK)
 			fiber_sleep(0);
-			vector_yield_deadline = clock_monotonic64() + 1000000;
-		}
 		/*
 		 * Sleep after at least one tuple is inserted to test
 		 * on_replace triggers for index build.
@@ -1723,6 +1883,7 @@ memtx_space_build_index(struct space *src_space, struct index *new_index,
 		}
 	}
 	iterator_delete(it);
+finish:
 	if (can_yield) {
 		if (is_vector)
 			memtx_space->vector_build = NULL;

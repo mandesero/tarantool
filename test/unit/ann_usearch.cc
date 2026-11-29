@@ -508,7 +508,8 @@ test_interrupted_insert(void)
 			reached_success = true;
 			ann_usearch_ops.finish(change);
 		} else {
-			if (status != ANN_WORK_LIMIT)
+			if (status != ANN_WORK_LIMIT ||
+			    control.work_done != budget)
 				consistent = false;
 			if (budget > 10)
 				stopped_late = true;
@@ -1220,6 +1221,138 @@ test_reuse_borrowed_owner(void)
 	check_plan();
 }
 
+/** Use consumed work as a deterministic monotonic clock. */
+static uint64_t
+build_clock(void *ctx)
+{
+	return ((struct ann_search_control *)ctx)->work_done;
+}
+
+static void
+test_build_budget(uint32_t dimension)
+{
+	plan(12);
+	struct owner owner = {};
+	struct ann_memory memory = owner_memory(&owner);
+	struct ann_config config = {dimension, ANN_L2, nullptr};
+	struct ann_backend *backend = nullptr;
+	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	is(ops->create(&config, &memory, &backend), ANN_OK, "create graph");
+	float data[257] = {};
+	struct ann_vector *vector = ann_vector_new(&memory, data, dimension);
+	struct ann_build_entry entries[] = {{1, vector}, {2, vector}};
+	struct ann_search_control control = {};
+	control.work_limit = 80;
+	is(ops->build_append(backend, entries, 2, nullptr, &control),
+	   ANN_WORK_LIMIT, "stop within a distance at the work limit");
+	is(control.work_done, control.work_limit, "charge partial distance");
+	ok(!ops->contains(backend, 1) && !ops->contains(backend, 2),
+	   "exhausted build publishes neither entry");
+	control.work_done = 0;
+	control.work_limit = UINT64_MAX;
+	control.deadline_ns = 64;
+	control.now_ns = build_clock;
+	control.ctx = &control;
+	is(ops->build_append(backend, entries, 2, nullptr, &control),
+	   ANN_TIMEOUT, "observe deadline while building a batch");
+	uint32_t interval = dimension <= 256 ? dimension : 32;
+	ok(control.work_done >= 64 && control.work_done < 64 + interval,
+	   "observe deadline within a bounded distance");
+	ok(!ops->contains(backend, 1) && !ops->contains(backend, 2),
+	   "timed out build publishes neither entry");
+	control.deadline_ns = 0;
+	is(ops->build_append(backend, entries, 2, nullptr, &control),
+	   ANN_OK, "retry on the same graph");
+	struct ann_change *change = nullptr;
+	fail_unless(ops->prepare_shared(backend, 3, vector, &change) == ANN_OK);
+	control.work_done = 0;
+	control.deadline_ns = 64;
+	is(ops->apply(change, &control), ANN_TIMEOUT,
+	   "observe deadline during a single insert");
+	ok(control.work_done >= 64 && control.work_done < 64 + interval,
+	   "single insert observes deadline within a bounded distance");
+	ops->rollback(change);
+	ops->finish(change);
+	ok(!ops->contains(backend, 3), "timed out insert publishes no entry");
+	ann_vector_unref(vector);
+	ops->destroy(backend);
+	ok(owner.bytes == 0 && owner.bad_free == 0, "release both owners");
+	check_plan();
+}
+
+/** Simulate another writer in the final executor wait. */
+struct build_interleave {
+	/** Generation under construction. */
+	struct ann_backend *backend;
+	/** Allocator for private traversal contexts. */
+	struct ann_memory memory;
+	/** Unresolved change held across the publication check. */
+	struct ann_change *retire;
+	/** Number of planning passes observed. */
+	unsigned passes;
+};
+
+static enum ann_status
+prepare_during_reverse(void *ctx, ann_build_range_f run_range, void *task,
+		       uint32_t count, struct ann_search_control *control)
+{
+	auto *writer = (struct build_interleave *)ctx;
+	enum ann_status rc = run_range(task, 0, count, &writer->memory,
+				       control);
+	if (rc != ANN_OK || ++writer->passes != 2)
+		return rc;
+	/* A prepared retire leaves the native root pointer unchanged. */
+	return ann_usearch_ops.prepare(writer->backend, ANN_RETIRE, 0, nullptr,
+				       0, &writer->retire);
+}
+
+static void
+test_reverse_build_interleave(void)
+{
+	plan(5);
+	struct owner owner = {};
+	struct ann_memory memory = owner_memory(&owner);
+	struct ann_hnsw_config hnsw = {2, 16, 16};
+	struct ann_config config = {2, ANN_L2, &hnsw};
+	struct ann_backend *backend;
+	auto &ops = ann_usearch_ops;
+	fail_unless(ops.create(&config, &memory, &backend) == ANN_OK);
+	float point[2] = {};
+	fail_unless(insert(&ops, backend, 0, point) == ANN_OK);
+	struct ann_build_entry entries[8];
+	for (unsigned i = 0; i < lengthof(entries); ++i) {
+		point[0] = i + 1;
+		entries[i] = {i + 1, ann_vector_new(&memory, point, 2)};
+		fail_unless(entries[i].vector != nullptr);
+	}
+	struct build_interleave writer = {backend, memory, nullptr, 0};
+	struct ann_build_executor exec = {
+		&writer, prepare_during_reverse, prepare_during_reverse,
+	};
+	struct ann_search_control control = {};
+	control.work_limit = UINT64_MAX;
+	is(ops.build_append(backend, entries, lengthof(entries), &exec,
+			    &control), ANN_BUSY,
+	   "reject batch after a write prepared during reverse planning");
+	ok(writer.passes == 2 && writer.retire != nullptr,
+	   "executor interleaved the write in the second pass");
+	bool untouched = ops.contains(backend, 0);
+	for (const auto &entry : entries)
+		untouched &= !ops.contains(backend, entry.label);
+	ok(untouched, "old graph remains visible without partial appends");
+	fail_unless(writer.retire != nullptr);
+	ops.rollback(writer.retire);
+	ops.finish(writer.retire);
+	is(ops.build_append(backend, entries, lengthof(entries), &exec,
+			    &control), ANN_OK,
+	   "replay after rollback succeeds");
+	for (auto &entry : entries)
+		ann_vector_unref(entry.vector);
+	ops.destroy(backend);
+	ok(owner.bytes == 0 && owner.bad_free == 0, "release graph and plans");
+	check_plan();
+}
+
 /** Reader-owned state; scratch allocation never touches the writer's owner. */
 struct snapshot_reader {
 	/** Frozen graph shared with the owner cord. */
@@ -1304,7 +1437,10 @@ test_concurrent_snapshot(void)
 int
 main(void)
 {
-	plan(24);
+	plan(27);
+	test_reverse_build_interleave();
+	test_build_budget(256);
+	test_build_budget(257);
 	test_lifecycle(ann_backend_find("flat"));
 	test_lifecycle(&ann_usearch_ops);
 	test_filtered_topk(ann_backend_find("flat"));

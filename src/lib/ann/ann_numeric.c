@@ -218,3 +218,13 @@ ann_distance_cosine_validated(const void *query, bool query_le,
 	return ann_distance_impl(query, query_le, vector, vector_le, dimension,
 				 ANN_COSINE, control, out, true);
 }
+
+enum ann_status
+ann_distance_l2_validated(const void *query, bool query_le,
+			  const void *vector, bool vector_le,
+			  uint32_t dimension,
+			  struct ann_search_control *control, double *out)
+{
+	return ann_distance_impl(query, query_le, vector, vector_le, dimension,
+				 ANN_L2, control, out, true);
+}

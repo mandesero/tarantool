@@ -71,17 +71,17 @@ ann_tuple_map_find(const struct ann_tuple_map *map, const void *tuple)
 }
 
 enum ann_status
-ann_tuple_map_prepare(struct ann_tuple_map *map)
+ann_tuple_map_reserve(struct ann_tuple_map *map, uint32_t extra)
 {
-	if (map->free_head != 0)
+	if (extra <= map->capacity - map->live_count)
 		return ANN_OK;
-	if (map->count == UINT32_MAX)
+	if (extra > UINT32_MAX - map->live_count)
 		return ANN_INVALID;
-	if (map->count < map->capacity)
-		return ANN_OK;
-	uint32_t capacity = map->capacity == 0 ? 8 :
-		map->capacity > UINT32_MAX / 2 ? UINT32_MAX :
-		map->capacity * 2;
+	uint32_t required = map->live_count + extra;
+	uint32_t capacity = map->capacity == 0 ? 8 : map->capacity;
+	while (capacity < required)
+		capacity = capacity > UINT32_MAX / 2 ? UINT32_MAX :
+			   capacity * 2;
 #if SIZE_MAX < UINT64_MAX
 	if (capacity > SIZE_MAX / sizeof(*map->tuples))
 		return ANN_INVALID;
@@ -146,6 +146,12 @@ ann_tuple_map_prepare(struct ann_tuple_map *map)
 	map->capacity = capacity;
 	map->hash_capacity = hash_capacity;
 	return ANN_OK;
+}
+
+enum ann_status
+ann_tuple_map_prepare(struct ann_tuple_map *map)
+{
+	return ann_tuple_map_reserve(map, 1);
 }
 
 uint64_t

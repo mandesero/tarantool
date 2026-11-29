@@ -29,6 +29,50 @@ g.after_each(function(cg)
     end)
 end)
 
+g.after_test('test_create_batch_conflicts_with_phantom', function(cg)
+    if t.tarantool.is_debug_build() then
+        cg.server:exec(function()
+            box.error.injection.set('ERRINJ_VECTOR_PUBLISH_COUNTDOWN', -1)
+            box.error.injection.set('ERRINJ_VECTOR_BUILD_PUBLISH_DELAY', false)
+        end)
+    end
+end)
+
+g.test_create_batch_conflicts_with_phantom = function(cg)
+    t.tarantool.skip_if_not_debug()
+    cg.server:exec(function()
+        local e = require('embedding').new
+        local fiber = require('fiber')
+        local s = box.space.vector_mvcc
+        local inject = box.error.injection.set
+        local opts = {type = 'vector', dimension = 2, distance = 'l2',
+                      unique = false, parts = {{2, 'embedding'}}}
+        s.index.vec:drop()
+        for i = 2, 128, 2 do
+            s:insert{i, e({i, 0})}
+        end
+        inject('ERRINJ_VECTOR_PUBLISH_COUNTDOWN', 0)
+        local builder = fiber.new(function()
+            s:create_index('vec', opts)
+        end)
+        builder:set_joinable(true)
+        local pause = 'ERRINJ_VECTOR_BUILD_PUBLISH_DELAY'
+        t.helpers.retrying({}, function()
+            t.assert(box.error.injection.get(pause))
+        end)
+        local inserted, insert_err = pcall(s.insert, s, {5, e({5, 0})})
+        inject(pause, false)
+        local ok, err = builder:join()
+        t.assert(inserted, insert_err)
+        t.assert_not(ok)
+        t.assert_equals(err.code, box.error.TRANSACTION_CONFLICT)
+        t.assert_equals(s.index.vec, nil)
+        local idx = s:create_index('vec', opts)
+        t.assert_equals(idx:len(), s:count())
+        t.assert_equals(idx:search({5, 0}, {limit = 1}), {{5, e({5, 0})}})
+    end)
+end
+
 g.test_len_counts_visible_tuples = function(cg)
     cg.server:exec(function()
         local e = require('embedding').new

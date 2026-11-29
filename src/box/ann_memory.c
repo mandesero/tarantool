@@ -31,13 +31,15 @@ union ann_quota_block {
 
 /** Charge the quota first and roll it back on allocation failure. */
 static void *
-ann_quota_alloc(void *ctx, size_t size)
+ann_quota_alloc_impl(void *ctx, size_t size, bool inject)
 {
 	struct ann_quota_memory *owner = ctx;
 	if (owner == NULL || owner->quota == NULL || size == 0 ||
 	    size > SIZE_MAX - sizeof(union ann_quota_block))
 		return NULL;
-	ERROR_INJECT_COUNTDOWN(ERRINJ_VECTOR_ALLOC, return NULL);
+	if (inject) {
+		ERROR_INJECT_COUNTDOWN(ERRINJ_VECTOR_ALLOC, return NULL);
+	}
 	size_t total = sizeof(union ann_quota_block) + size;
 	if (total > QUOTA_MAX)
 		return NULL;
@@ -70,6 +72,18 @@ ann_quota_alloc(void *ctx, size_t size)
 	owner->charged += charged;
 	owner->blocks++;
 	return block + 1;
+}
+
+static void *
+ann_quota_alloc(void *ctx, size_t size)
+{
+	return ann_quota_alloc_impl(ctx, size, true);
+}
+
+static void *
+ann_quota_worker_alloc(void *ctx, size_t size)
+{
+	return ann_quota_alloc_impl(ctx, size, false);
 }
 
 static void
@@ -150,4 +164,14 @@ ann_quota_memory_bind(struct ann_quota_memory *owner)
 		.free = ann_quota_free,
 	};
 	return result;
+}
+
+/** Worker scratch uses private block counters and no TX injections. */
+struct ann_memory
+ann_quota_memory_bind_worker(struct ann_quota_memory *owner)
+{
+	assert(owner->gc_deadline == 0);
+	struct ann_memory memory = ann_quota_memory_bind(owner);
+	memory.alloc = ann_quota_worker_alloc;
+	return memory;
 }
