@@ -43,6 +43,7 @@
 #include "txn.h"
 #include "memtx_tx.h"
 #include "memtx_tree.h"
+#include "memtx_vector.h"
 #include "iproto_constants.h"
 #include "xrow.h"
 #include "xstream.h"
@@ -825,6 +826,17 @@ memtx_engine_prepare(struct engine *engine, struct txn *txn)
 	return 0;
 }
 
+/** Without MVCC, tuple bindings can be retired after the statement decision. */
+static void
+memtx_engine_gc_vector_tuple(struct space *space, struct tuple *tuple)
+{
+	for (uint32_t i = 0; i < space->index_count; ++i) {
+		struct index *index = space->index[i];
+		if (index->def->type == VECTOR)
+			memtx_vector_index_gc_tuple(index, tuple);
+	}
+}
+
 static void
 memtx_engine_commit(struct engine *engine, struct txn *txn)
 {
@@ -842,6 +854,10 @@ memtx_engine_commit(struct engine *engine, struct txn *txn)
 			struct space *space = stmt->space;
 			struct tuple *old_tuple;
 			memtx_tuple_list_foreach(undo->old_tuples, old_tuple, {
+				if (!memtx_tx_manager_use_mvcc_engine &&
+				    old_tuple != undo->new_tuple)
+					memtx_engine_gc_vector_tuple(space,
+								     old_tuple);
 				if (space->upgrade != NULL)
 					memtx_space_upgrade_untrack_tuple(
 						space->upgrade, old_tuple);
@@ -855,7 +871,6 @@ memtx_engine_rollback_statement(struct engine *engine, struct txn *txn,
 				struct txn_stmt *stmt)
 {
 	(void)engine;
-	(void)txn;
 	/* Only roll back the changes if they were made. */
 	if (stmt->engine_savepoint == NULL)
 		return;
@@ -891,6 +906,10 @@ memtx_engine_rollback_statement(struct engine *engine, struct txn *txn,
 	if (memtx_tx_manager_use_mvcc_engine)
 		return memtx_tx_history_rollback_stmt(stmt);
 
+	struct memtx_vector_build_guard *build = memtx_space->vector_build;
+	if (build != NULL && txn->psn != 0 && txn->psn < build->first_psn)
+		build->rolled_back = true;
+
 	if (memtx_space->replace == memtx_space_replace_all_keys)
 		index_count = space->index_count;
 	else if (memtx_space->replace == memtx_space_replace_primary_key)
@@ -917,6 +936,8 @@ memtx_engine_rollback_statement(struct engine *engine, struct txn *txn,
 		tuple_ref(old_tuple);
 	});
 	if (new_tuple != NULL) {
+		if (old_tuples == NULL || old_tuples->tuple != new_tuple)
+			memtx_engine_gc_vector_tuple(space, new_tuple);
 		memtx_space_update_tuple_stat(space, new_tuple, NULL);
 		tuple_unref(new_tuple);
 	}

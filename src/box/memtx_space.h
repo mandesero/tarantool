@@ -40,6 +40,14 @@ extern "C" {
 
 struct memtx_engine;
 
+/** Detect physical undo of writers prepared before an online VECTOR build. */
+struct memtx_vector_build_guard {
+	/** First prepare sequence number covered by the build's DML trigger. */
+	int64_t first_psn;
+	/** An older prepared statement was physically rolled back. */
+	bool rolled_back;
+};
+
 struct memtx_space {
 	struct space base;
 	/**
@@ -56,6 +64,8 @@ struct memtx_space {
 	 * tuples within one unique primary key.
 	 */
 	uint64_t rowid;
+	/** Borrowed guard of the online VECTOR DDL, or NULL. */
+	struct memtx_vector_build_guard *vector_build;
 	/**
 	 * A pointer to replace function, set to different values
 	 * at different stages of recovery.
