@@ -70,6 +70,21 @@ vector_search_iterator_next(struct iterator *base, struct tuple **out)
 	return 0;
 }
 
+/** VECTOR materialization may yield while its pinned graph is searched. */
+static int
+vector_search_iterator_next_prepared(struct iterator *base, struct tuple **out)
+{
+	if (vector_search_iterator_next(base, out) != 0)
+		return -1;
+	if (!index_weak_ref_check(&base->index_ref)) {
+		*out = NULL;
+		return 0;
+	}
+	struct space *space =
+		index_weak_ref_get_space_checked(&base->index_ref);
+	return memtx_prepare_result_tuple(space, out);
+}
+
 struct iterator *
 memtx_vector_search_iterator_new(struct index *index,
 				 const struct memtx_vector_search_opts *opts)
@@ -82,7 +97,7 @@ memtx_vector_search_iterator_new(struct index *index,
 	struct vector_search_iterator *it = xcalloc(1, size);
 	iterator_create(&it->base, index);
 	it->base.next_internal = vector_search_iterator_next;
-	it->base.next = memtx_iterator_next;
+	it->base.next = vector_search_iterator_next_prepared;
 	it->base.position = generic_iterator_position;
 	it->base.free = vector_search_iterator_free;
 	it->index = index;

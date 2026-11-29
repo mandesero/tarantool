@@ -2294,11 +2294,9 @@ end
 
 base_index_mt.select_ffi = function(index, key, opts)
     check_index_arg(index, 'select', 2)
-    if builtin.box_read_ffi_is_disabled then
+    -- VECTOR may yield to the worker pool while holding its encoded key.
+    if builtin.box_read_ffi_is_disabled or index.type == 'VECTOR' then
         return base_index_mt.select_luac(index, key, opts)
-    end
-    if index.type == 'VECTOR' then
-        check_vector_select_opts(opts, nil, 2)
     end
     -- Encode the key on cord ibuf. Note, since the ibuf may be
     -- reallocated when we encode iterator_pos, we can't use the pointers
