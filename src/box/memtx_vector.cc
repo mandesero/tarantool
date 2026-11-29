@@ -10,6 +10,8 @@
 #include "errinj.h"
 #include "fiber.h"
 #include "clock.h"
+#include "coio_task.h"
+#include "cfg.h"
 #include "trivia/util.h"
 
 #include "tuple.h"
@@ -29,6 +31,7 @@
 #include "lib/ann/ann_vector.h"
 #include "lib/ann/ann_hnsw.h"
 
+#include <cfenv>
 #include <cmath>
 
 /** A memtx secondary index backed by one ANN graph. */
@@ -434,21 +437,29 @@ vector_index_should_stop(void *ctx)
 	return fiber_is_cancelled();
 }
 
+/** Return the current TX fiber slice deadline, if any. */
+static uint64_t
+vector_index_slice_deadline(void)
+{
+	/* Recovery can rebuild an index for longer than a client slice. */
+	if (!box_is_configured())
+		return 0;
+	double deadline = cord()->call_time + cord()->slice.err;
+	if (std::isfinite(deadline) && deadline > 0 &&
+	    deadline < (double)UINT64_MAX / 1000000000.0)
+		return (uint64_t)(deadline * 1000000000.0);
+	return 0;
+}
+
 /** Bound client ANN work by the current fiber slice. */
 static struct ann_search_control
 vector_index_control(void)
 {
 	struct ann_search_control control = {};
+	control.deadline_ns = vector_index_slice_deadline();
 	control.work_limit = 1ULL << 32;
 	control.now_ns = vector_index_now_ns;
 	control.should_stop = vector_index_should_stop;
-	/* Recovery can rebuild an index for longer than a client slice. */
-	if (!box_is_configured())
-		return control;
-	double deadline = cord()->call_time + cord()->slice.err;
-	if (std::isfinite(deadline) && deadline > 0 &&
-	    deadline < (double)UINT64_MAX / 1000000000.0)
-		control.deadline_ns = (uint64_t)(deadline * 1000000000.0);
 	return control;
 }
 
@@ -720,6 +731,403 @@ fail:
 	return -1;
 }
 
+/** Maximum number of worker-pool tasks submitted by one build batch. */
+enum { VECTOR_BUILD_WORKERS_MAX = 8 };
+
+/** TX-owned state for one attempt to append a range of labels. */
+struct vector_rebuild_batch {
+	/** Index pinned until the rebuild returns. */
+	struct memtx_vector_index *index;
+	/** Validate the schema identity after waiting for workers. */
+	struct index_weak_ref *ref;
+	/** Allocator of the private generation. */
+	struct ann_quota_memory *owner;
+	/** Validate these label identities again after the wait. */
+	const struct ann_build_entry *entries;
+	/** Number of labels to check. */
+	uint32_t count;
+};
+
+/** State passed to the common executor by CREATE INDEX and rebuild. */
+struct vector_build_executor {
+	/** The graph allocator may lend its reserve while the writer yields. */
+	struct ann_quota_memory *owner;
+	/** Inject a wait at the operation's prepublication boundary. */
+	enum errinj_id publish_delay;
+	/** Revalidate the caller's input on TX after all workers finish. */
+	enum ann_status (*validate)(void *arg);
+	/** Caller-owned validation state. */
+	void *arg;
+};
+
+/** State shared by the workers for one batch. */
+struct vector_build_wait {
+	/** TX floating-point controls for work moved from the writer. */
+	const fenv_t *environment;
+	/** Fiber that drains the completions. Only accessed on TX. */
+	struct fiber *fiber;
+	/** Number of outstanding tasks, updated by TX completion callbacks. */
+	unsigned pending;
+	/** TX mirrors cancellation while the workers borrow the snapshot. */
+	bool cancelled;
+};
+
+struct vector_build_tasks;
+
+/** A queued task can outlive the caller without borrowing its inputs. */
+struct vector_build_task {
+	/** EIO work and completion callbacks. */
+	struct coio_task task;
+	/** Keeps the task storage alive until the last EIO callback. */
+	struct vector_build_tasks *owner;
+	/** Borrowed inputs, or NULL after detaching a queued task on TX. */
+	struct vector_build_job *job;
+	/** Claimed atomically by either the worker or the cancelling TX. */
+	bool claimed;
+};
+
+/** Tasks for one batch, including any cancelled tasks still in EIO. */
+struct vector_build_tasks {
+	/** Tasks that have not completed their TX callback. */
+	uint32_t pending;
+	/** EIO tasks for this batch. */
+	struct vector_build_task items[0];
+};
+
+/** Limit the number of task batches retained by a congested EIO queue. */
+static unsigned vector_build_inflight;
+
+/** Worker state, reused on TX only after the completion callback. */
+struct vector_build_job {
+	/** EIO task while the worker may still use this state. */
+	struct vector_build_task *request;
+	/** Parallel operation state. */
+	struct vector_build_wait *wait;
+	/** Shared memtx quota for this worker's private scratch owner. */
+	struct quota *quota;
+	/** True when the worker borrows a share of the writer's reserve. */
+	bool use_reserve;
+	/** Exclusive share of the reserve in that case. */
+	size_t reserved;
+	/** Plan the assigned half-open range. */
+	ann_build_range_f plan;
+	/** Adapter-owned batch pinned until every job is drained. */
+	void *arg;
+	/** First position to plan. */
+	uint32_t begin;
+	/** Position past the last assigned position. */
+	uint32_t end;
+	/** Worker control with its share of the batch work budget. */
+	struct ann_search_control control;
+	/** ANN result reported to TX. */
+	enum ann_status status;
+};
+
+static bool
+vector_build_worker_cancelled(void *arg)
+{
+	auto *wait = static_cast<struct vector_build_wait *>(arg);
+	return __atomic_load_n(&wait->cancelled, __ATOMIC_RELAXED);
+}
+
+/** Keep all allocator bookkeeping private to this worker. */
+static int
+vector_build_job_run(struct coio_task *task)
+{
+	auto *request = container_of(task, struct vector_build_task, task);
+	if (__atomic_exchange_n(&request->claimed, true, __ATOMIC_ACQ_REL))
+		return 0;
+	struct vector_build_job *job = request->job;
+	const fenv_t *environment = job->wait->environment;
+	fenv_t previous;
+	if (environment != NULL &&
+	    (fegetenv(&previous) != 0 || fesetenv(environment) != 0)) {
+		job->status = ANN_INVALID;
+		return 0;
+	}
+	struct ann_quota_memory owner;
+	ann_quota_memory_create(&owner, job->quota);
+	owner.use_reserve = job->use_reserve;
+	owner.reserved = job->reserved;
+	struct ann_memory scratch = ann_quota_memory_bind_worker(&owner);
+	job->status = job->plan(job->arg, job->begin, job->end, &scratch,
+				&job->control);
+	assert(owner.blocks == 0 && owner.reserved == job->reserved);
+	if (environment != NULL && fesetenv(&previous) != 0)
+		job->status = ANN_INVALID;
+	return 0;
+}
+
+/** Do not wake the writer until its last borrowed input is released. */
+static int
+vector_build_job_done(struct coio_task *task)
+{
+	auto *request = container_of(task, struct vector_build_task, task);
+	struct vector_build_job *job = request->job;
+	if (job != NULL) {
+		job->request = NULL;
+		if (--job->wait->pending == 0)
+			fiber_wakeup(job->wait->fiber);
+	}
+	struct vector_build_tasks *owner = request->owner;
+	coio_task_destroy(task);
+	if (--owner->pending == 0) {
+		--vector_build_inflight;
+		free(owner);
+	}
+	return 0;
+}
+
+/** Stop queued tasks and let already running tasks release their inputs. */
+static void
+vector_build_stop_queued(struct vector_build_job *jobs, uint32_t count,
+			 enum ann_status status)
+{
+	for (uint32_t i = 0; i < count; ++i) {
+		struct vector_build_job *job = &jobs[i];
+		struct vector_build_task *request = job->request;
+		if (request == NULL ||
+		    __atomic_exchange_n(&request->claimed, true,
+					__ATOMIC_ACQ_REL))
+			continue;
+		request->job = NULL;
+		job->request = NULL;
+		job->status = status;
+		--job->wait->pending;
+	}
+}
+
+/** Wait only for workers that have already borrowed the batch inputs. */
+static enum ann_status
+vector_build_run_ranges(void *arg, ann_build_range_f plan, void *task,
+			uint32_t count, struct ann_search_control *control,
+			bool reverse)
+{
+	auto *exec = static_cast<struct vector_build_executor *>(arg);
+	int pool_size = cfg_geti("worker_pool_threads");
+	uint32_t workers = MAX(1, MIN(pool_size, VECTOR_BUILD_WORKERS_MAX));
+	if (control->work_done >= control->work_limit)
+		return ANN_WORK_LIMIT;
+	enum ann_status status = ann_search_control_poll(control);
+	if (status != ANN_OK)
+		return status;
+	uint64_t remaining = control->work_limit - control->work_done;
+	workers = MIN(MIN(count, workers), remaining);
+	assert(workers > 0);
+	struct vector_build_tasks *requests = NULL;
+	fenv_t environment;
+	if (vector_build_inflight / 2 < (unsigned)pool_size &&
+	    (!reverse || fegetenv(&environment) == 0)) {
+		size_t size = sizeof(*requests) +
+			      workers * sizeof(requests->items[0]);
+		requests = (struct vector_build_tasks *)
+			realloc_with_free(NULL, size);
+		if (requests != NULL)
+			memset(requests, 0, size);
+	}
+	if (requests == NULL) {
+		struct ann_memory scratch = ann_quota_memory_bind(exec->owner);
+		status = plan(task, 0, count, &scratch, control);
+		return status == ANN_OK ? exec->validate(exec->arg) : status;
+	}
+	++vector_build_inflight;
+	requests->pending = workers;
+	struct vector_build_wait wait = {
+		reverse ? &environment : NULL, fiber(), workers,
+		fiber_is_cancelled(),
+	};
+	struct vector_build_job jobs[VECTOR_BUILD_WORKERS_MAX];
+	bool use_reserve = exec->owner->use_reserve;
+	size_t reserved = use_reserve ? exec->owner->reserved / workers /
+			  QUOTA_UNIT_SIZE * QUOTA_UNIT_SIZE : 0;
+	/*
+	 * Lend disjoint shares without changing the recorded quota charge.
+	 * DML allocates from ordinary quota until all shares are returned.
+	 */
+	exec->owner->use_reserve = false;
+	for (uint32_t i = 0; i < workers; ++i) {
+		auto *job = &jobs[i];
+		struct vector_build_task *request = &requests->items[i];
+		job->request = request;
+		request->owner = requests;
+		request->job = job;
+		job->wait = &wait;
+		job->quota = exec->owner->quota;
+		job->use_reserve = use_reserve;
+		job->reserved = reserved;
+		job->plan = plan;
+		job->arg = task;
+		job->begin = count * i / workers;
+		job->end = count * (i + 1) / workers;
+		job->control = *control;
+		job->control.ctx = &wait;
+		job->control.should_stop = vector_build_worker_cancelled;
+		job->control.work_done = 0;
+		job->control.work_limit = remaining / workers +
+					  (i < remaining % workers);
+		coio_task_create(&request->task, vector_build_job_run,
+				 vector_build_job_done);
+		coio_task_post(&request->task);
+	}
+	while (wait.pending != 0) {
+		uint64_t now = vector_index_now_ns(NULL);
+		uint64_t deadline = control->deadline_ns;
+		if (fiber_is_cancelled()) {
+			__atomic_store_n(&wait.cancelled, true,
+					 __ATOMIC_RELAXED);
+			vector_build_stop_queued(jobs, workers, ANN_STOPPED);
+		} else if (deadline != 0 && now >= deadline) {
+			vector_build_stop_queued(jobs, workers, ANN_TIMEOUT);
+		} else if (deadline != 0) {
+			fiber_yield_timeout((deadline - now) / 1000000000.0);
+			continue;
+		}
+		if (wait.pending != 0)
+			fiber_yield();
+	}
+	if (reverse) {
+		ERROR_INJECT_COUNTDOWN(
+			ERRINJ_VECTOR_REVERSE_PUBLISH_COUNTDOWN, {
+			errinj(exec->publish_delay, ERRINJ_BOOL)->bparam = true;
+		});
+	}
+	ERROR_INJECT_YIELD(exec->publish_delay);
+	exec->owner->use_reserve = use_reserve;
+	for (uint32_t i = 0; i < workers; ++i)
+		control->work_done += jobs[i].control.work_done;
+
+	/* Workers retained the old deadline while TX entered a new slice. */
+	control->deadline_ns = vector_index_slice_deadline();
+	status = ann_search_control_poll(control);
+	if (status != ANN_OK)
+		return status;
+	status = exec->validate(exec->arg);
+	if (status != ANN_OK)
+		return status;
+	/*
+	 * A lane can exhaust its share while others have room. Retry that
+	 * range on TX using what remains of the common work and quota limits.
+	 * The first attempt's work stays charged.
+	 */
+	struct ann_memory scratch = ann_quota_memory_bind(exec->owner);
+	for (uint32_t i = 0; i < workers; ++i) {
+		const struct vector_build_job *job = &jobs[i];
+		status = job->status;
+		if (status == ANN_WORK_LIMIT || status == ANN_OUT_OF_MEMORY)
+			status = plan(task, job->begin, job->end, &scratch,
+				      control);
+		if (status != ANN_OK)
+			return status;
+	}
+	return ANN_OK;
+}
+
+static enum ann_status
+vector_build_run(void *arg, ann_build_range_f plan, void *task,
+		 uint32_t count, struct ann_search_control *control)
+{
+	return vector_build_run_ranges(arg, plan, task, count, control, false);
+}
+
+static enum ann_status
+vector_build_reverse_run(void *arg, ann_build_range_f plan, void *task,
+			 uint32_t count, struct ann_search_control *control)
+{
+	return vector_build_run_ranges(arg, plan, task, count, control, true);
+}
+
+/** Discard planning if the index or any retained group has been replaced. */
+static enum ann_status
+vector_rebuild_validate(void *arg)
+{
+	auto *batch = static_cast<struct vector_rebuild_batch *>(arg);
+	if (!index_weak_ref_check(batch->ref))
+		return ANN_BUSY;
+	for (uint32_t i = 0; i < batch->count; ++i) {
+		const struct ann_build_entry *entry = &batch->entries[i];
+		struct vector_group *group =
+			vector_group_get(batch->index, entry->label);
+		if (group == NULL || group->vector != entry->vector)
+			return ANN_BUSY;
+	}
+	return ANN_OK;
+}
+
+/** Finish a stale range on TX to guarantee progress under DML. */
+static enum ann_status
+vector_rebuild_insert(struct memtx_vector_index *index, uint64_t label,
+		      struct ann_search_control *control)
+{
+	struct vector_group *group = vector_group_get(index, label);
+	if (group == NULL || index->ops->contains(index->builder, label))
+		return ANN_OK;
+	struct ann_change *change = NULL;
+	enum ann_status status = index->ops->prepare_shared(
+		index->builder, label, group->vector, &change);
+	if (status == ANN_OK) {
+		status = index->ops->apply(change, control);
+		if (status != ANN_OK)
+			index->ops->rollback(change);
+		index->ops->finish(change);
+	}
+	if (status == ANN_OK)
+		index->ops->set_live(index->builder, label,
+				     group->live_count != 0);
+	return status;
+}
+
+/** Plan and publish a bounded range of retained embedding groups. */
+static enum ann_status
+vector_rebuild_append(struct vector_rebuild_batch *batch, uint32_t begin,
+		      uint32_t end, struct ann_search_control *control)
+{
+	struct memtx_vector_index *index = batch->index;
+	struct ann_build_entry entries[ANN_BUILD_BATCH_MAX];
+	uint32_t count = 0;
+	for (uint32_t i = begin; i < end; ++i) {
+		struct vector_group *group =
+			vector_group_get(index, (uint64_t)i + 1);
+		if (group == NULL ||
+		    index->ops->contains(index->builder, group->label))
+			continue;
+		entries[count++] = {group->label, group->vector};
+	}
+	if (count == 0)
+		return ANN_OK;
+	if (count > 1 && index->ops->build_append != NULL) {
+		batch->entries = entries;
+		batch->count = count;
+		struct vector_build_executor worker = {
+			batch->owner, ERRINJ_VECTOR_REBUILD_PUBLISH_DELAY,
+			vector_rebuild_validate, batch,
+		};
+		struct ann_build_executor exec = {
+			&worker, vector_build_run, vector_build_reverse_run,
+		};
+		enum ann_status status = index->ops->build_append(
+			index->builder, entries, count, &exec, control);
+		if (status == ANN_OK) {
+			for (uint32_t i = 0; i < count; ++i) {
+				uint64_t label = entries[i].label;
+				struct vector_group *group =
+					vector_group_get(index, label);
+				index->ops->set_live(index->builder, label,
+						     group->live_count != 0);
+			}
+			return ANN_OK;
+		}
+		if (status != ANN_BUSY || !index_weak_ref_check(batch->ref))
+			return status;
+	}
+	for (uint32_t i = begin; i < end; ++i) {
+		enum ann_status status =
+			vector_rebuild_insert(index, (uint64_t)i + 1, control);
+		if (status != ANN_OK)
+			return status;
+	}
+	return ANN_OK;
+}
+
 int
 memtx_vector_index_rebuild(struct index *base)
 {
@@ -764,7 +1172,7 @@ memtx_vector_index_rebuild(struct index *base)
 		goto fail_status;
 	index->builder = replacement;
 	owner->use_reserve = false;
-	for (uint32_t i = 0; i < end; ++i) {
+	for (uint32_t i = 0; i < end;) {
 		if (box_check_slice() != 0)
 			goto out;
 		bool must_yield = clock_monotonic64() >= yield_deadline;
@@ -787,25 +1195,22 @@ memtx_vector_index_rebuild(struct index *base)
 			control = vector_index_control();
 			yield_deadline = clock_monotonic64() + 1000000;
 		}
-		struct vector_group *group = vector_group_get(index, i + 1);
-		if (group == NULL ||
-		    index->ops->contains(replacement, group->label))
-			continue;
-		struct ann_change *change = NULL;
+		uint32_t next = i + MIN(end - i, (uint32_t)ANN_BUILD_BATCH_MAX);
+		struct vector_rebuild_batch batch = {
+			index, &ref, owner, NULL, 0,
+		};
 		owner->use_reserve = true;
-		status = index->ops->prepare_shared(
-			replacement, group->label, group->vector, &change);
-		if (status == ANN_OK) {
-			status = index->ops->apply(change, &control);
-			if (status != ANN_OK)
-				index->ops->rollback(change);
-			index->ops->finish(change);
-		}
+		status = vector_rebuild_append(&batch, i, next, &control);
 		owner->use_reserve = false;
+		if (!index_weak_ref_check(&ref)) {
+			diag_set(ClientError, ER_MODIFY_INDEX,
+				 base->def->name, base->def->space_name,
+				 "VECTOR replaced during rebuild");
+			goto out;
+		}
 		if (status != ANN_OK)
 			goto fail_status;
-		index->ops->set_live(replacement, group->label,
-					group->live_count != 0);
+		i = next;
 		if (owner->bytes > index->temporary_peak)
 			index->temporary_peak = owner->bytes;
 	}
@@ -945,6 +1350,126 @@ vector_prepare_group(struct memtx_vector_index *index, struct tuple *tuple,
 	return ANN_OK;
 }
 
+/** Attach a version after the graph and label have been published. */
+static void
+vector_binding_publish(struct memtx_vector_index *index,
+		       struct vector_binding *binding,
+		       struct vector_group *group, struct tuple *tuple)
+{
+	binding->tuple = tuple;
+	binding->group = group;
+	binding->live = true;
+	rlist_add_entry(&group->versions, binding, link);
+	++group->live_count;
+	uint64_t label = ann_tuple_map_insert(&index->tuples, tuple);
+	index->tuples.values[label - 1] = (uintptr_t)binding;
+	tuple_ref(tuple);
+	vector_group_set_live(index, group);
+}
+
+/** Both scalar failure and a rejected DDL batch discard unpublished groups. */
+static void
+vector_group_delete(struct memtx_vector_index *index, struct vector_group *group)
+{
+	assert(rlist_empty(&group->versions));
+	ann_tuple_map_remove(&index->groups, group);
+	ann_vector_unref(group->vector);
+	struct ann_memory memory = index->groups.memory;
+	memory.free(memory.ctx, group, sizeof(*group));
+}
+
+/** TX validation after the worker wait, before the graph can publish. */
+struct vector_create_batch {
+	/** Unpublished DDL index. */
+	struct memtx_vector_index *index;
+	/** Reserve one tuple binding for each staged group. */
+	uint32_t count;
+	/** Re-read the primary range in the DDL transaction. */
+	int (*validate)(void *arg);
+	/** The caller's pinned tuples and primary cursor. */
+	void *arg;
+	/** Preserve a diagnostic raised by the range check. */
+	int validation_result;
+};
+
+/** The DML trigger can consume tuple-map capacity while the DDL yields. */
+static enum ann_status
+vector_create_validate(void *arg)
+{
+	auto *batch = static_cast<struct vector_create_batch *>(arg);
+	batch->validation_result = batch->validate(batch->arg);
+	if (batch->validation_result < 0)
+		return ANN_INVALID;
+	if (batch->validation_result > 0)
+		return ANN_BUSY;
+	return ann_tuple_map_reserve(&batch->index->tuples, batch->count);
+}
+
+int
+memtx_vector_index_build_batch(struct index *base, struct tuple **tuples,
+			       uint32_t count, int (*validate)(void *),
+			       void *validate_arg)
+{
+	static_assert((int)MEMTX_VECTOR_BUILD_BATCH_MAX <= ANN_BUILD_BATCH_MAX);
+	assert(count > 1 && count <= MEMTX_VECTOR_BUILD_BATCH_MAX);
+	auto *index = (struct memtx_vector_index *)base;
+	if (index->ops->build_append == NULL)
+		return 1;
+	struct ann_memory memory = index->tuples.memory;
+	struct vector_binding *bindings[MEMTX_VECTOR_BUILD_BATCH_MAX];
+	struct vector_group *groups[MEMTX_VECTOR_BUILD_BATCH_MAX];
+	struct ann_build_entry entries[MEMTX_VECTOR_BUILD_BATCH_MAX];
+	struct vector_create_batch batch = {
+		index, count, validate, validate_arg, 0,
+	};
+	struct vector_build_executor worker = {
+		index->memory_owner, ERRINJ_VECTOR_BUILD_PUBLISH_DELAY,
+		vector_create_validate, &batch,
+	};
+	struct ann_build_executor exec = {
+		&worker, vector_build_run, vector_build_reverse_run,
+	};
+	struct ann_search_control control = vector_index_control();
+	enum ann_status status = ANN_OK;
+	uint32_t staged = 0;
+	for (; staged < count; ++staged) {
+		status = vector_prepare_group(index, tuples[staged], NULL,
+					      &groups[staged]);
+		if (status != ANN_OK)
+			break;
+		bindings[staged] = (struct vector_binding *)
+			memory.alloc(memory.ctx, sizeof(*bindings[staged]));
+		if (bindings[staged] == NULL) {
+			vector_group_delete(index, groups[staged]);
+			status = ANN_OUT_OF_MEMORY;
+			break;
+		}
+		struct vector_group *group = groups[staged];
+		entries[staged] = {group->label, group->vector};
+	}
+	if (status == ANN_OK)
+		status = index->ops->build_append(index->backend, entries,
+						  count, &exec, &control);
+	if (status != ANN_OK) {
+		for (uint32_t i = 0; i < staged; ++i) {
+			memory.free(memory.ctx, bindings[i],
+				    sizeof(*bindings[i]));
+			vector_group_delete(index, groups[i]);
+		}
+		if (batch.validation_result < 0)
+			return -1;
+		if (status == ANN_BUSY)
+			return 1;
+		return vector_index_diag(status, "build");
+	}
+	for (uint32_t i = 0; i < count; ++i)
+		vector_binding_publish(index, bindings[i], groups[i],
+				       tuples[i]);
+	index->embedding_peak = MAX(index->embedding_peak,
+				    (uint64_t)index->groups.live_count);
+	return 0;
+}
+
 void
 memtx_vector_index_set_replace_source(struct index *base, struct tuple *tuple)
 {
@@ -1041,18 +1566,8 @@ vector_replace(struct memtx_vector_index *index, struct tuple *old_tuple,
 		vector_binding_set_live(index, old, false);
 	if (existing != NULL)
 		vector_binding_set_live(index, existing, true);
-	if (binding != NULL) {
-		binding->tuple = new_tuple;
-		binding->group = group;
-		binding->live = true;
-		rlist_add_entry(&group->versions, binding, link);
-		++group->live_count;
-		uint64_t label =
-			ann_tuple_map_insert(&index->tuples, new_tuple);
-		index->tuples.values[label - 1] = (uintptr_t)binding;
-		tuple_ref(new_tuple);
-		vector_group_set_live(index, group);
-	}
+	if (binding != NULL)
+		vector_binding_publish(index, binding, group, new_tuple);
 	return 0;
 
 fail:
@@ -1060,11 +1575,8 @@ fail:
 		index->ops->rollback(result->changes[i]);
 		index->ops->finish(result->changes[i]);
 	}
-	if (result->new_group) {
-		ann_tuple_map_remove(&index->groups, group);
-		ann_vector_unref(group->vector);
-		memory.free(memory.ctx, group, sizeof(*group));
-	}
+	if (result->new_group)
+		vector_group_delete(index, group);
 	if (binding != NULL)
 		memory.free(memory.ctx, binding, sizeof(*binding));
 	return vector_index_diag(status, "replace");

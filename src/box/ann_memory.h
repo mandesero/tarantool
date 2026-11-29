@@ -46,6 +46,13 @@ ann_quota_memory_reserve(struct ann_quota_memory *owner, size_t bytes);
 struct ann_memory
 ann_quota_memory_bind(struct ann_quota_memory *owner);
 
+/**
+ * Bind worker-private scratch to the shared quota or an exclusive share
+ * of a TX reserve. No yielding GC or TX-local injection runs on the worker.
+ */
+struct ann_memory
+ann_quota_memory_bind_worker(struct ann_quota_memory *owner);
+
 /** Enable yielding frees after a generation becomes unreachable. */
 void
 ann_quota_memory_start_gc(struct ann_quota_memory *owner);

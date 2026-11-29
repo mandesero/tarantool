@@ -10,3 +10,5 @@
   search, and rebuild counters through `index:stat()`.
   The single-layer graph reports expanded nodes and traversal restarts.
   Search statistics expose computed distances and consumed budget units.
+- Parallelize VECTOR rebuild and CREATE INDEX with bounded worker batches.
+  TX revalidates each batch before publishing it.

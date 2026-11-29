@@ -48,6 +48,13 @@ ann_distance_raw(const void *query, bool query_le, const void *vector,
 #define ANN_COORDINATES_NATIVE_LE 0
 #endif
 
+/** Squared L2 distance for previously validated coordinates. */
+enum ann_status
+ann_distance_l2_validated(const void *query, bool query_le,
+			  const void *vector, bool vector_le,
+			  uint32_t dimension,
+			  struct ann_search_control *control, double *out);
+
 /** Cosine distance for coordinates already validated for that metric. */
 enum ann_status
 ann_distance_cosine_validated(const void *query, bool query_le,

@@ -412,9 +412,12 @@ test_distance_packed(void)
 }
 
 static void
-test_cosine_validated(void)
+test_distance_validated(enum ann_metric metric)
 {
 	plan(21);
+	__typeof__(&ann_distance_l2_validated) distance =
+		metric == ANN_L2 ? ann_distance_l2_validated :
+				   ann_distance_cosine_validated;
 	enum { DIMENSION = 67 };
 	float query[DIMENSION] = {
 		FLT_MAX, -FLT_MAX / 2, -0.0f, FLT_TRUE_MIN, -1,
@@ -437,7 +440,7 @@ test_cosine_validated(void)
 	for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
 		fail_unless(fesetround(modes[i]) == 0);
 		double expected;
-		fail_unless(ann_distance(query, vector, DIMENSION, ANN_COSINE,
+		fail_unless(ann_distance(query, vector, DIMENSION, metric,
 					 NULL, &expected) == ANN_OK);
 		for (unsigned format = 0; format < 4; ++format) {
 			bool q_le = format & 1;
@@ -447,7 +450,7 @@ test_cosine_validated(void)
 			struct ann_search_control control =
 				search_control(DIMENSION);
 			double result;
-			enum ann_status status = ann_distance_cosine_validated(
+			enum ann_status status = distance(
 				q, q_le, v, v_le, DIMENSION, &control, &result);
 			bool matches = status == ANN_OK &&
 				       memcmp(&result, &expected, sizeof(result))
@@ -461,7 +464,7 @@ test_cosine_validated(void)
 
 	double result = -1;
 	struct ann_search_control control = search_control(DIMENSION - 1);
-	enum ann_status status = ann_distance_cosine_validated(
+	enum ann_status status = distance(
 		query, false, packed_vector, true, DIMENSION, &control,
 		&result);
 	ok(status == ANN_WORK_LIMIT && control.work_done == DIMENSION - 1 &&
@@ -470,9 +473,8 @@ test_cosine_validated(void)
 	control = search_control(DIMENSION);
 	control.ctx = &polls;
 	control.should_stop = stop_on_second_poll;
-	status = ann_distance_cosine_validated(query, false, packed_vector,
-					       true, DIMENSION, &control,
-					       &result);
+	status = distance(query, false, packed_vector, true, DIMENSION,
+			  &control, &result);
 	ok(status == ANN_STOPPED && control.work_done == 32 && result == -1,
 	   "cancellation interrupts processing at the next block");
 	polls = 0;
@@ -480,19 +482,18 @@ test_cosine_validated(void)
 	control.ctx = &polls;
 	control.deadline_ns = 2;
 	control.now_ns = advancing_clock;
-	status = ann_distance_cosine_validated(query, false, packed_vector,
-					       true, DIMENSION, &control,
-					       &result);
+	status = distance(query, false, packed_vector, true, DIMENSION,
+			  &control, &result);
 	ok(status == ANN_TIMEOUT && control.work_done == 32 && result == -1,
 	   "deadline interrupts processing at the next block");
 	polls = 0;
 	control.work_done = 0;
-	status = ann_distance_cosine_validated(query, false, packed_vector,
-					       true, 1, &control, &result);
+	status = distance(query, false, packed_vector, true, 1, &control,
+			  &result);
 	ok(status == ANN_TIMEOUT && control.work_done == 1 && result == -1,
 	   "deadline is also checked before publishing a short result");
-	status = ann_distance_cosine_validated(query, false, packed_vector,
-					       true, DIMENSION, NULL, &result);
+	status = distance(query, false, packed_vector, true, DIMENSION, NULL,
+			  &result);
 	ok(status == ANN_OK && isfinite(result), "control is optional");
 	check_plan();
 }
@@ -1151,11 +1152,12 @@ test_backend_snapshot(void)
 int
 main(void)
 {
-	plan(13);
+	plan(14);
 	test_numeric();
 	test_distance_control();
 	test_distance_packed();
-	test_cosine_validated();
+	test_distance_validated(ANN_COSINE);
+	test_distance_validated(ANN_L2);
 	test_lifecycle();
 	test_control("flat");
 	test_control("hnsw");

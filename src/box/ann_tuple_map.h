@@ -46,6 +46,10 @@ ann_tuple_map_destroy(struct ann_tuple_map *map);
 uint64_t
 ann_tuple_map_find(const struct ann_tuple_map *map, const void *tuple);
 
+/** Reserve room for additional entries, including recyclable labels. */
+enum ann_status
+ann_tuple_map_reserve(struct ann_tuple_map *map, uint32_t extra);
+
 /** Reserve space for one new binding before graph mutation. */
 enum ann_status
 ann_tuple_map_prepare(struct ann_tuple_map *map);
