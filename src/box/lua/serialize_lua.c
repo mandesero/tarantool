@@ -38,6 +38,7 @@
 #include "say.h"
 
 #include "lib/core/decimal.h"
+#include "mp_embedding.h"
 #include "mp_extension_types.h"
 #include "tt_uuid.h"
 
@@ -629,6 +630,23 @@ out:
 	emit_brace_close(d, indent);
 }
 
+/** Render packed coordinates as a Lua array, like the other text codecs. */
+static void
+dump_embedding(struct lua_dumper *d, struct node *node, int indent)
+{
+	const char *data = node->field.sval.data;
+	uint32_t dimension = node->field.sval.len / sizeof(float);
+	lua_createtable(d->L, dimension, 0);
+	for (uint32_t i = 0; i < dimension; ++i) {
+		lua_pushnumber(d->L, embedding_f32le_load(data, i));
+		lua_rawseti(d->L, -2, i + 1);
+	}
+	node->field.type = MP_ARRAY;
+	node->field.size = dimension;
+	dump_array(d, node, indent);
+	lua_pop(d->L, 1);
+}
+
 /**
  * Dump a map entry.
  */
@@ -765,9 +783,9 @@ emit_node(struct lua_dumper *d, struct node *nd, int indent,
  * Dump a node.
  */
 static int
-dump_node(struct lua_dumper *d, struct node *nd, int indent)
+dump_node(struct lua_dumper *d, struct node *node, int indent)
 {
-	struct luaL_field *field = &nd->field;
+	struct luaL_field *field = &node->field;
 	char buf[DT_IVAL_TO_STRING_BUFSIZE];
 	int ltype = lua_type(d->L, -1);
 	const char *str = NULL;
@@ -810,15 +828,15 @@ dump_node(struct lua_dumper *d, struct node *nd, int indent)
 		break;
 	case MP_STR:
 	case MP_BIN:
-		nd->mask |= NODE_QUOTE;
+		node->mask |= NODE_QUOTE;
 		str = field->sval.data;
 		len = field->sval.len;
 		break;
 	case MP_ARRAY:
-		dump_array(d, nd, indent);
+		dump_array(d, node, indent);
 		break;
 	case MP_MAP:
-		dump_table(d, nd, indent);
+		dump_table(d, node, indent);
 		break;
 	case MP_BOOL:
 		if (field->bval) {
@@ -845,24 +863,27 @@ dump_node(struct lua_dumper *d, struct node *nd, int indent)
 		break;
 	case MP_EXT:
 		switch (field->ext_type) {
+		case MP_EMBEDDING:
+			dump_embedding(d, node, indent);
+			break;
 		case MP_DECIMAL:
-			nd->mask |= NODE_QUOTE;
+			node->mask |= NODE_QUOTE;
 			str = decimal_str(field->decval);
 			len = strlen(str);
 			break;
 		case MP_UUID:
-			nd->mask |= NODE_QUOTE;
+			node->mask |= NODE_QUOTE;
 			str = tt_uuid_str(field->uuidval);
 			len = UUID_STR_LEN;
 			break;
 		case MP_DATETIME:
-			nd->mask |= NODE_QUOTE;
+			node->mask |= NODE_QUOTE;
 			str = buf;
 			len = datetime_snprint(buf, sizeof(buf),
 					       field->dateval);
 			break;
 		case MP_INTERVAL:
-			nd->mask |= NODE_QUOTE;
+			node->mask |= NODE_QUOTE;
 			str = buf;
 			len = interval_snprint(buf, sizeof(buf),
 					       field->interval);
@@ -885,7 +906,7 @@ dump_node(struct lua_dumper *d, struct node *nd, int indent)
 		return -1;
 	}
 
-	return emit_node(d, nd, indent, str, len);
+	return emit_node(d, node, indent, str, len);
 }
 
 /**
