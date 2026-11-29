@@ -698,8 +698,7 @@ static int dump_node(struct lua_yaml_dumper *dumper)
    if (anchor && !*anchor)
       return 1;
 
-   int top = lua_gettop(dumper->L);
-   luaL_checkfield(dumper->L, dumper->cfg, top, &field);
+   luaL_checkfield(dumper->L, dumper->cfg, lua_gettop(dumper->L), &field);
    switch(field.type) {
    case MP_UINT:
       snprintf(buf, sizeof(buf) - 1, "%" PRIu64, field.ival);
@@ -777,6 +776,9 @@ static int dump_node(struct lua_yaml_dumper *dumper)
       break;
    case MP_EXT:
       switch (field.ext_type) {
+      case MP_EMBEDDING:
+         luaL_field_to_embedding_array(dumper->L, &field);
+         return dump_array(dumper, &field, anchor);
       case MP_DECIMAL:
          str = decimal_str(field.decval);
          len = strlen(str);

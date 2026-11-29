@@ -393,7 +393,7 @@ static void json_append_data(lua_State *l, struct luaL_serializer *cfg,
     json_append_object(l, cfg, current_depth + 1, json);
     return;
     case MP_ARRAY:
-    /* Array */
+encode_array:
     if (current_depth >= cfg->encode_max_depth) {
         if (! cfg->encode_deep_as_nil)
             luaL_error(l, "Too high nest level");
@@ -403,6 +403,9 @@ static void json_append_data(lua_State *l, struct luaL_serializer *cfg,
     return;
     case MP_EXT:
         switch (field.ext_type) {
+        case MP_EMBEDDING:
+            luaL_field_to_embedding_array(l, &field);
+            goto encode_array;
         case MP_DECIMAL:
         {
             const char *str = decimal_str(field.decval);

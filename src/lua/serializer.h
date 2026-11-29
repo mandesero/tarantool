@@ -414,6 +414,10 @@ luaL_checkfield(struct lua_State *L, struct luaL_serializer *cfg, int idx,
 		luaT_error(L);
 }
 
+/** Replace a checked embedding at the stack top with its coordinate array. */
+void
+luaL_field_to_embedding_array(struct lua_State *L, struct luaL_field *field);
+
 /* }}} Fill luaL_field */
 
 /* {{{ Set map / array hint */

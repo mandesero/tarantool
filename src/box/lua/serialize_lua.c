@@ -845,6 +845,10 @@ dump_node(struct lua_dumper *d, struct node *nd, int indent)
 		break;
 	case MP_EXT:
 		switch (field->ext_type) {
+		case MP_EMBEDDING:
+			luaL_field_to_embedding_array(d->L, field);
+			dump_array(d, nd, indent);
+			break;
 		case MP_DECIMAL:
 			nd->mask |= NODE_QUOTE;
 			str = decimal_str(field->decval);
