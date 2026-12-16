@@ -4,9 +4,12 @@ local aboard = require('internal.config.utils.aboard')
 local digest = require('digest')
 local fiber = require('fiber')
 local fio = require('fio')
+local fun = require('fun')
 local t = require('luatest')
 local certificates = require('certificates')
 local checker_module = require('internal.ssl_certificate')
+local metrics = require('metrics')
+local ssl = require('metrics.tarantool.ssl')
 local helpers = require('test.config-luatest.helpers')
 
 local g = helpers.group()
@@ -29,14 +32,57 @@ local function write(path, data)
     assert(fh:close())
 end
 
+local function new_checker()
+    local state = {paths = {}, board = aboard.new({log_f = function() end})}
+    local checker = checker_module.new({
+        fiber_name = 'ssl_certificate.test',
+        discover = function(_, records, add)
+            for _, path in ipairs(state.paths) do
+                add(records, path, 'test')
+            end
+            if state.on_discover ~= nil then
+                state.on_discover()
+            end
+        end,
+        new_alerts = function()
+            return state.board:new_namespace('test')
+        end,
+        log_errors = false,
+    })
+    return checker, state
+end
+
 g.before_each(function(g)
     g.dir = fio.tempdir()
+    metrics.clear()
+    ssl.set_source(nil)
 end)
 
 g.after_each(function(g)
+    local f = t.tarantool.find_fiber_by_name('ssl_certificate.test')
+    if f ~= nil then
+        f:cancel()
+    end
     certificates.unregister('certificate-metrics-test')
+    ssl.set_source(nil)
+    metrics.clear()
     fio.rmtree(g.dir)
 end)
+
+g.test_refresh_during_startup = function()
+    local checker, state = new_checker()
+    state.on_discover = function()
+        state.on_discover = nil
+        fiber.create(function()
+            state.paths = {cert}
+            checker.request_check('registration')
+        end)
+    end
+    checker.apply({})
+    t.helpers.retrying({}, function()
+        t.assert(checker.snapshot().files[fio.abspath(cert)].success)
+    end)
+end
 
 g.test_certificate_parser_yields = function()
     -- Exclude the yields from file I/O.
@@ -108,6 +154,34 @@ g.test_short_serial_numbers = function()
     end
 end
 
+g.test_group_schema = function()
+    local config = require('internal.config.instance_config')
+    for _, filter in ipairs({'include', 'exclude'}) do
+        config:validate({metrics = {[filter] = {'ssl'}}})
+        local variants = config:jsonschema().properties.metrics.properties
+            [filter].items.anyOf[1].enum
+        t.assert_items_include(variants, {'ssl'})
+    end
+end
+
+g.test_relative_paths_keep_configured_symlink_name = function(g)
+    local target = fio.pathjoin(g.dir, 'target.pem')
+    write(target, read(cert))
+    assert(fio.symlink(target, fio.pathjoin(g.dir, 'current.pem')))
+    local checker, state = new_checker()
+    local cwd = fio.cwd()
+    assert(fio.chdir(g.dir))
+    local expected = fio.pathjoin(fio.cwd(), 'current.pem')
+    state.paths = {'./current.pem', 'current.pem', 'target.pem'}
+    local ok, err = pcall(checker.apply, {})
+    assert(fio.chdir(cwd))
+    t.assert(ok, tostring(err))
+    local files = checker.snapshot().files
+    t.assert_equals(fun.iter(files):length(), 2)
+    t.assert(files[expected].success)
+    t.assert(files[fio.pathjoin(fio.dirname(expected), 'target.pem')].success)
+end
+
 g.test_application_registration = function()
     local name = 'certificate-metrics-test'
     local paths = {cert}
@@ -147,6 +221,92 @@ g.test_reject_entire_invalid_bundle = function()
         t.assert_str_contains(tostring(err), 'Error loading SSL certificate')
         t.assert_not_str_contains(tostring(err), '\n')
     end
+end
+
+g.test_rotation_failure_recovery_and_removal = function(g)
+    local checker, state = new_checker()
+    local path = fio.pathjoin(g.dir, 'current.pem')
+    write(path, read(cert) .. read(ca))
+    state.paths = {path, path}
+    checker.apply({})
+    local old = checker.snapshot()
+    t.assert_equals(fun.iter(old.files):length(), 1)
+    t.assert_equals(#old.files[path].certificates, 2)
+    t.assert_ge(old.last_check, old.files[path].last_check)
+
+    write(path, read(cert2))
+    checker._check()
+    t.assert(checker.snapshot().success)
+    t.assert_equals(#checker.snapshot().files[path].certificates, 1)
+    t.assert_equals(#old.files[path].certificates, 2)
+
+    write(path, 'invalid')
+    checker._check()
+    t.assert_not(checker.snapshot().success)
+    local file = checker.snapshot().files[path]
+    t.assert_not(file.success)
+    t.assert_equals(file.certificates, {})
+    t.assert_not(state.board:is_empty())
+
+    write(path, read(cert))
+    checker._check()
+    t.assert(checker.snapshot().success)
+    t.assert(state.board:is_empty())
+    state.paths = {}
+    checker._check()
+    t.assert(checker.snapshot().success)
+    t.assert_equals(checker.snapshot().files, {})
+end
+
+g.test_caught_internal_failure_clears_inventory = function(g)
+    local checker, state = new_checker()
+    local path = fio.pathjoin(g.dir, 'missing.pem')
+    state.paths = {cert, path}
+    checker.apply({})
+    t.assert_not_equals(checker.snapshot().files[fio.abspath(cert)], nil)
+    state.paths = {cert}
+    local drop = state.board.drop
+    state.board.drop = function() error('injected internal failure') end
+    t.assert_not(checker._check_noexcept())
+    t.assert_equals(checker.snapshot().files, {})
+    t.assert_not(checker.snapshot().success)
+    state.board.drop = drop
+    t.assert(checker._check_noexcept())
+    t.assert(checker.snapshot().success)
+end
+
+g.test_atomic_publication_and_cached_non_yielding_collection = function()
+    local checker, state = new_checker()
+    state.paths = {cert}
+    checker.apply({})
+    local old = checker.snapshot()
+    ssl.set_source(checker.snapshot, 'i-001')
+    metrics.cfg({include = {'ssl'}})
+    local started = fiber.channel(1)
+    local release = fiber.channel(1)
+    state.paths = {cert, ca}
+    state.on_discover = function()
+        started:put(true)
+        release:get()
+    end
+    local checking = fiber.new(checker._check)
+    checking:set_joinable(true)
+    t.assert(started:get(5))
+    local open = fio.open
+    fio.open = function() error('scrape attempted file IO') end
+    local csw = fiber.self():csw()
+    local ok, result = pcall(metrics.collect, {invoke_callbacks = true})
+    local after = fiber.self():csw()
+    fio.open = open
+    release:put(true)
+    local joined, err = checking:join()
+    t.assert(joined, tostring(err))
+    t.assert(ok, tostring(result))
+    t.assert_equals(after, csw)
+    -- Two checker gauges, two file gauges and one expiration gauge.
+    t.assert_equals(#result, 5)
+    t.assert_not_equals(checker.snapshot(), old)
+    t.assert_equals(#metrics.collect({invoke_callbacks = true}), 8)
 end
 
 local function configured(cconfig, config, previous_cert)
@@ -244,6 +404,7 @@ g.test_replication_and_sharding_inventory = function(g)
     t.assert(records[storage_cert].components.sharding)
     t.assert(records[storage_ca].components.sharding)
     t.assert_equals(records[ignored], nil)
+    t.assert(checker_module.snapshot().success)
 
     local replicasets = cconfig.groups.g.replicasets
     local advertise = replicasets.r2.instances.storage.iproto.advertise
@@ -258,6 +419,7 @@ g.test_replication_and_sharding_inventory = function(g)
     records = configured(cconfig, config, new_cert)
     for _, path in ipairs({cert2, peer_ca, new_cert, storage_ca}) do
         t.assert_equals(records[fio.abspath(path)], nil)
+        t.assert_equals(checker_module.snapshot().files[fio.abspath(path)], nil)
     end
     t.assert(records[fio.abspath(cert)].components.replication)
     t.assert(records[fio.abspath(ca)].components.replication)
@@ -271,7 +433,8 @@ end
 g.test_connpool_certificates = function(g)
     local dir = fio.abspath(cert_dir)
     local missing = fio.pathjoin(g.dir, 'missing.crt')
-    local client = fio.pathjoin(dir, 'client.crt')
+    local client = fio.pathjoin(g.dir, 'client.crt')
+    assert(fio.copyfile(fio.pathjoin(dir, 'client.crt'), client))
     local function peer(socket, params)
         return {iproto = {advertise = {peer = {uri = socket, params = params}}}}
     end
@@ -297,29 +460,130 @@ g.test_connpool_certificates = function(g)
                     ssl_key_file = fio.pathjoin(dir, 'client.key'),
                 }),
                 broken = peer('unix/:./{{ context.broken }}'),
+                retry = peer(socket, {
+                    transport = 'ssl', ssl_ca_file = 'retry.crt',
+                }),
             },
         },
-        verify_args = {fio.abspath(ca), client, missing},
-        verify = function(ca, client, missing)
+        verify_args = {fio.abspath(ca), client, missing, fio.abspath(cert2)},
+        verify = function(ca, client, missing, web_cert)
             local pool = require('experimental.connpool')
             local checker = require('internal.ssl_certificate')
-            local files = checker._discover
+            local function files()
+                return checker.snapshot().files
+            end
             t.assert_equals(files()[ca], nil)
             t.assert_equals(files()[client], nil)
             t.assert_equals(files()[missing], nil)
+            -- The pool has already been scanned when this source runs.
+            local certificates = require('certificates')
+            local calls, ok, err = 0
+            local function web()
+                calls = calls + 1
+                certificates.register('web', web)
+                ok, err = pcall(pool.connect, 'broken')
+                return {web_cert}
+            end
+            certificates.register('web', web)
+            t.helpers.retrying({}, function()
+                t.assert_not(files()[missing].success)
+                t.assert(files()[web_cert].success)
+            end)
+            t.assert_not(ok)
+            t.assert_str_contains(err, 'Unable to connect')
+            local fio = require('fio')
+            local retry = fio.abspath('retry.crt')
             t.assert_error_msg_contains('Unable to connect', pool.connect,
-                                        'broken')
+                                        'retry')
             t.assert_items_equals(pool.filter({instances = {
                 'online', 'offline',
             }}), {'online'})
-            t.assert(files()[ca].components.connpool)
-            t.assert(files()[client].components.connpool)
-            t.assert(files()[missing].components.connpool)
+            t.helpers.retrying({}, function()
+                t.assert(files()[ca].success)
+                t.assert(files()[client].success)
+                t.assert_not(files()[missing].success)
+                t.assert_not(files()[retry].success)
+            end)
+            -- A retry with the same path must refresh the failed check.
+            assert(fio.copyfile(ca, retry))
+            local conn = pool.connect('retry')
+            t.assert(conn:ping())
+            t.helpers.retrying({}, function()
+                t.assert(files()[retry].success)
+            end)
+            -- Expire both cached connections and the failed attempt.
             t.helpers.retrying({}, function()
                 t.assert_equals(files()[ca], nil)
                 t.assert_equals(files()[client], nil)
                 t.assert_equals(files()[missing], nil)
+                -- Explicit connect() pins this connection in the cache.
+                t.assert(files()[retry].success)
+                t.assert(checker.snapshot().success)
             end)
+            t.assert(files()[web_cert].success)
+            t.assert_equals(calls, 1)
+
+            -- The CA may be restored before the pool tries to reconnect.
+            assert(fio.unlink(retry))
+            certificates.unregister('web')
+            t.helpers.retrying({}, function()
+                t.assert_equals(files()[web_cert], nil)
+                t.assert_not(files()[retry].success)
+            end)
+            assert(fio.copyfile(ca, retry))
+            conn:close()
+            conn = pool.connect('retry')
+            t.helpers.retrying({}, function()
+                t.assert(files()[retry].success)
+            end)
+
+            -- A synchronous error must not stop the reconnect watchdog.
+            assert(fio.unlink(retry))
+            conn:close()
+            t.helpers.retrying({timeout = 8}, function()
+                t.assert_not(files()[retry].success)
+            end)
+
+            -- Start another failed attempt while the idle watchdog
+            -- is closing its last unpinned connection.
+            local netbox = require('net.box')
+            local connect = netbox.connect
+            netbox.connect = function(...)
+                local c = connect(...)
+                c:on_disconnect(function() pcall(pool.connect, 'broken') end)
+                return c
+            end
+            t.assert_equals(pool.filter({instances = {'online'}}), {'online'})
+            netbox.connect = connect
+            t.helpers.retrying({}, function()
+                t.assert_not(files()[missing].success)
+            end)
+            -- The pinned connection must outlive the idle timeout
+            -- even between failed reconnect attempts.
+            t.assert_not(files()[retry].success)
+            t.helpers.retrying({}, function()
+                t.assert_equals(files()[missing], nil)
+            end)
+            assert(fio.copyfile(ca, retry))
+            t.helpers.retrying({timeout = 8}, function()
+                t.assert(files()[retry].success)
+            end)
+
+            -- The certificate can recover while the peer remains offline.
+            local function connect_offline()
+                t.assert_error_msg_contains('Unable to connect', pool.connect,
+                                            'offline')
+                t.helpers.retrying({}, function()
+                    t.assert(files()[client].success)
+                end)
+            end
+            connect_offline()
+            assert(fio.rename(client, client .. '.bak'))
+            checker._check()
+            t.assert_not(files()[client].success)
+            assert(fio.rename(client .. '.bak', client))
+            connect_offline()
+            t.assert(checker._discover()[client].components.connpool)
         end,
     })
 end
@@ -354,4 +618,35 @@ g.test_real_explicit_replication_inventory = function()
     t.assert_equals(failures, {})
     t.assert(records[fio.abspath(cert2)].components.iproto)
     t.assert(records[fio.abspath(ca)].components.replication)
+end
+
+g.test_app_file_registration = function(g)
+    local function script(path)
+        return ([[
+            require('certificates').register('web', function()
+                return {%q}
+            end)
+        ]]):format(fio.abspath(path))
+    end
+    local function verify(path)
+        local metrics = require('metrics')
+        t.helpers.retrying({}, function()
+            local files = {}
+            for _, m in ipairs(metrics.collect({invoke_callbacks = true})) do
+                if m.metric_name == 'certificate_time_to_expire' then
+                    table.insert(files, m.label_pairs.cert_file)
+                end
+            end
+            t.assert_equals(files, {path})
+        end)
+    end
+    helpers.reload_success_case(g, {
+        options = {['app.file'] = 'main.lua', ['metrics.include'] = {'ssl'}},
+        script = script(cert),
+        verify = verify,
+        verify_args = {fio.basename(cert)},
+        script_2 = script(ca),
+        verify_2 = verify,
+        verify_args_2 = {fio.basename(ca)},
+    })
 end

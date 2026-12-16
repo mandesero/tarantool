@@ -118,6 +118,7 @@ local function new(opts)
     local alerts
     local checker_fiber
     local alert_keys = {}
+    local snapshot
     local CHECKER_ALERT_KEY = 'checker_failure'
 
     local function discover(pool_only)
@@ -169,6 +170,7 @@ local function new(opts)
         end
         local records, failures = discover(pool_only)
         now = now or clock.time()
+        local next_snapshot = {files = {}, success = next(failures) == nil}
         local next_alert_keys = {}
         local alerts_changed = false
         for name, err in pairs(failures) do
@@ -180,7 +182,15 @@ local function new(opts)
             }) or alerts_changed
         end
         for path, record in pairs(records) do
-            local expiration, err = read_expiration(path)
+            local expiration, err, certificates = read_expiration(path)
+            next_snapshot.files[path] = {
+                certificates = certificates or {},
+                success = certificates ~= nil,
+                last_check = clock.time(),
+            }
+            if certificates == nil then
+                next_snapshot.success = false
+            end
             local key, changed = update_alert(path, record, expiration, err,
                                               now)
             alerts_changed = alerts_changed or changed
@@ -197,6 +207,8 @@ local function new(opts)
         if alerts_changed and opts.on_change ~= nil then
             opts.on_change(config)
         end
+        next_snapshot.last_check = clock.time()
+        snapshot = next_snapshot
     end
 
     local function check(now)
@@ -206,6 +218,7 @@ local function new(opts)
         checking = nil
         check_lock:get()
         if not ok then
+            snapshot = {files = {}, success = false, last_check = clock.time()}
             error(err, 0)
         end
     end
@@ -225,7 +238,7 @@ local function new(opts)
             if unset_ok and changed then
                 set_status_noexcept()
             end
-            return true
+            return snapshot.success
         end
         if opts.log_errors ~= false then
             log.error('Failed to check SSL certificate expiration: %s', err)
@@ -296,6 +309,7 @@ local function new(opts)
         _discover = discover,
         request_check = request_check,
         _read_expiration = read_expiration,
+        snapshot = function() return snapshot end,
         _constants = {
             check_interval = CHECK_INTERVAL,
             expiry_warning_period = EXPIRY_WARNING_PERIOD,

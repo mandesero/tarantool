@@ -13,3 +13,5 @@
   to provide a list of paths. Registering the same name replaces the
   callback. Both registration and `unregister(name)` schedule a background
   check.
+  The new `ssl` metrics group reports when each certificate expires and
+  whether the latest check succeeded for each file and for the instance.

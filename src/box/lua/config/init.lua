@@ -788,6 +788,8 @@ function methods._startup_impl(self, instance_name, config_file)
         self:_apply_on_startup({phase = 2})
     end
 
+    require('metrics.tarantool.ssl').set_source(ssl_certificate.snapshot,
+                                                self._instance_name)
     self:_post_apply()
     self:_set_status_based_on_alerts()
     if self._status == 'ready' or self._status == 'check_warnings' then
