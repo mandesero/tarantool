@@ -49,10 +49,13 @@
 #include "core/diag.h"
 #include "core/fiber.h"
 #include "core/mp_ctx.h"
+#include "core/ssl.h"
 #include "core/tt_static.h"
+#include "lua/error.h"
 #include "lua/utils.h"
 #include "lua/msgpack.h"
 #include "mpstream/mpstream.h"
+#include "scoped_guard.h"
 #include "small/region.h"
 #include "small/rlist.h"
 
@@ -486,6 +489,33 @@ fail:
 
 /* }}} */
 
+/** Parse a PEM bundle in a worker thread. The call may yield. */
+static int
+lbox_ssl_cert_info_parse(struct lua_State *L)
+{
+	size_t size;
+	const char *data = luaL_checklstring(L, 1, &size);
+	auto *head = ssl_cert_info_parse(data, size);
+	if (head == NULL)
+		return luaT_push_nil_and_error(L);
+	auto guard = make_scoped_guard([=] { ssl_cert_info_delete(head); });
+	lua_newtable(L);
+	int i = 0;
+	for (auto *cert = head; cert != NULL; cert = cert->next) {
+		lua_createtable(L, 0, 5);
+		lua_pushnumber(L, cert->not_after);
+		lua_setfield(L, -2, "expiration");
+		lua_pushstring(L, cert->issuer);
+		lua_setfield(L, -2, "cert_cn_issuer");
+		lua_pushstring(L, cert->subject);
+		lua_setfield(L, -2, "cert_cn_subject");
+		lua_pushstring(L, cert->serial);
+		lua_setfield(L, -2, "serial_number_cert");
+		lua_rawseti(L, -2, ++i);
+	}
+	return 1;
+}
+
 /**
  * Lua/C wrapper over box_txn_set_isolation. Is used in lua sources instead of
  * a ffi call because box_txn_set_isolation yields occasionally.
@@ -571,6 +601,7 @@ box_lua_misc_init(struct lua_State *L)
 {
 	static const struct luaL_Reg boxlib_internal[] = {
 		{"prepare_auth", lbox_prepare_auth},
+		{"ssl_cert_info_parse", lbox_ssl_cert_info_parse},
 		{"select", lbox_select},
 		{"txn_set_isolation", lbox_txn_set_isolation},
 		{"generate_space_id", lbox_generate_space_id},

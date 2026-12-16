@@ -387,7 +387,6 @@ g.test_certificate_read_does_not_block_event_loop = function(g)
 end
 
 g.test_read_expiration_failures = function(g)
-    local ffi = require('ffi')
     local ssl_certificate = require('internal.ssl_certificate')
     g.temp_dir = fio.tempdir()
     local path = fio.pathjoin(g.temp_dir, 'invalid.pem')
@@ -406,11 +405,6 @@ g.test_read_expiration_failures = function(g)
         t.assert_equals(expiration, nil)
         t.assert_equals(type(err), 'string')
     end
-
-    local timestamp = ffi.new('int64_t[1]', 42)
-    t.assert_equals(ffi.C.ssl_cert_get_not_after('', 2147483648, timestamp), -1)
-    t.assert_equals(tonumber(timestamp[0]), 0)
-    t.assert_str_contains(tostring(box.error.last()), 'too large')
 end
 
 g.test_checks_are_serialized = function()

@@ -2,15 +2,9 @@ local checks = require('checks')
 local clock = require('clock')
 local datetime = require('datetime')
 local digest = require('digest')
-local ffi = require('ffi')
 local fiber = require('fiber')
 local fio = require('fio')
 local log = require('log')
-
-ffi.cdef([[
-    int ssl_cert_get_not_after(const char *data, size_t size,
-                               int64_t *timestamp);
-]])
 
 local CHECK_INTERVAL = 12 * 60 * 60
 local EXPIRY_WARNING_PERIOD = 30 * 24 * 60 * 60
@@ -69,12 +63,18 @@ local function read_expiration(path)
         return nil, tostring(close_err)
     end
     local data = table.concat(chunks)
-    local timestamp = ffi.new('int64_t[1]')
-    if ffi.C.ssl_cert_get_not_after(data, #data, timestamp) ~= 0 then
-        local err = box.error.last()
-        return nil, err ~= nil and tostring(err) or 'unknown error'
+    local certs, err = box.internal.ssl_cert_info_parse(data)
+    if certs == nil then
+        return nil, tostring(err)
     end
-    return tonumber(timestamp[0])
+    local expiration = certs[1].expiration
+    for _, cert in ipairs(certs) do
+        expiration = math.min(expiration, cert.expiration)
+        cert.valid_until = datetime.new({
+            timestamp = cert.expiration, tzoffset = 0,
+        }):format()
+    end
+    return expiration, nil, certs
 end
 
 local function sorted_components(components)

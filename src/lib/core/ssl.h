@@ -24,14 +24,32 @@ ssl_init(void);
 void
 ssl_free(void);
 
+/** Metadata for one certificate in a PEM inventory. */
+struct ssl_cert_info {
+	/** Next certificate, or NULL. */
+	struct ssl_cert_info *next;
+	/** Expiration Unix timestamp. */
+	int64_t not_after;
+	/** Issuer Common Name in UTF-8. */
+	char *issuer;
+	/** Subject Common Name in UTF-8. */
+	char *subject;
+	/** Canonical hexadecimal serial number. */
+	char *serial;
+};
+
 /**
- * Parse the first PEM certificate in @a data (@a size bytes).
- *
- * On success returns 0 and stores the timestamp in @a timestamp.
- * On error returns -1 and sets diag.
+ * Parse a certificate-only PEM bundle without verifying trust or loading keys.
+ * Yields until the coio worker is done. Keep @a data alive during the call.
+ * Return the inventory to be freed with ssl_cert_info_delete().
+ * On invalid input or duplicate labels, return NULL and set diag.
  */
-int
-ssl_cert_get_not_after(const char *data, size_t size, int64_t *timestamp);
+struct ssl_cert_info *
+ssl_cert_info_parse(const char *data, size_t size);
+
+/** Release a certificate inventory (NULL is allowed). */
+void
+ssl_cert_info_delete(struct ssl_cert_info *info);
 
 /**
  * Creates and returns an SSL context.

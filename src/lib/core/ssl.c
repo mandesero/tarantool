@@ -6,6 +6,7 @@
 #include "ssl.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <openssl/crypto.h>
@@ -17,10 +18,11 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
+#include <string.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 
+#include "coio_task.h"
 #include "diag.h"
 #include "iostream.h"
 #include "say.h"
@@ -108,55 +110,211 @@ ssl_free(void)
 #endif
 }
 
-/** Parse the first PEM certificate expiry time as a Unix timestamp. */
-int
-ssl_cert_get_not_after(const char *data, size_t size, int64_t *timestamp)
+void
+ssl_cert_info_delete(struct ssl_cert_info *info)
 {
-	*timestamp = 0;
+	while (info != NULL) {
+		struct ssl_cert_info *next = info->next;
+		OPENSSL_free(info->issuer);
+		OPENSSL_free(info->subject);
+		OPENSSL_free(info->serial);
+		OPENSSL_free(info);
+		info = next;
+	}
+}
+
+/** Return the first common name in UTF-8, or an empty string if absent. */
+static char *
+ssl_cert_common_name(X509_NAME *name)
+{
+	int index = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+	if (index < 0)
+		return OPENSSL_strdup("");
+	X509_NAME_ENTRY *entry = X509_NAME_get_entry(name, index);
+	unsigned char *text = NULL;
+	int len = ASN1_STRING_to_UTF8(&text, X509_NAME_ENTRY_get_data(entry));
+	if (len < 0)
+		return NULL;
+	/* Embedded NUL would truncate the name in metric labels. */
+	char *result = NULL;
+	if (memchr(text, 0, len) == NULL)
+		result = OPENSSL_strndup((const char *)text, len);
+	OPENSSL_free(text);
+	return result;
+}
+
+/**
+ * PEM_read_bio_X509() skips unrelated input and accepts trailing DER
+ * data. Require exactly one certificate per block, with no PEM headers.
+ */
+static X509 *
+ssl_cert_read(const char **data, size_t *size)
+{
+	static const char begin[] = "-----BEGIN CERTIFICATE-----";
+	size_t len = sizeof(begin) - 1;
+	if (*size <= len || memcmp(*data, begin, len) != 0)
+		return NULL;
+	if ((*data)[len] == '\r')
+		++len;
+	if (*size <= len || (*data)[len] != '\n')
+		return NULL;
+	/*
+	 * A dash cannot occur in base64. Stop at the first marker line
+	 * so OpenSSL cannot skip a missing footer and consume the next
+	 * certificate.
+	 */
+	const char *marker = memchr(*data + len, '-', *size - len);
+	if (marker == NULL || marker[-1] != '\n')
+		return NULL;
+	const char *nl = memchr(marker, '\n', *data + *size - marker);
+	len = nl == NULL ? *size : (size_t)(nl + 1 - *data);
+	/* OpenSSL ignores the rest of a PEM line after a NUL. */
+	if (memchr(*data, '\0', len) != NULL)
+		return NULL;
+	BIO *bio = BIO_new_mem_buf(*data, (int)len);
+	if (bio == NULL)
+		return NULL;
+	char *name = NULL;
+	char *header = NULL;
+	unsigned char *der = NULL;
+	long der_size = 0;
+	int decoded = PEM_read_bio(bio, &name, &header, &der, &der_size);
+	*data += len;
+	*size -= len;
+	BIO_free(bio);
+	X509 *cert = NULL;
+	if (decoded == 1 && strcmp(name, "CERTIFICATE") == 0 &&
+	    header[0] == 0) {
+		const unsigned char *cursor = der;
+		cert = d2i_X509(NULL, &cursor, der_size);
+		if (cert != NULL && cursor != der + der_size) {
+			X509_free(cert);
+			cert = NULL;
+		}
+	}
+	OPENSSL_free(name);
+	OPENSSL_free(header);
+	OPENSSL_free(der);
+	return cert;
+}
+
+/** Extract the expiration time and the labels identifying a certificate. */
+static int
+ssl_cert_info_create(struct ssl_cert_info *info, X509 *cert, ASN1_TIME *epoch)
+{
+	int days, seconds;
+	if (ASN1_TIME_diff(&days, &seconds, epoch,
+			   X509_get0_notAfter(cert)) != 1)
+		return -1;
+	info->not_after = (int64_t)days * 86400 + seconds;
+	info->issuer = ssl_cert_common_name(X509_get_issuer_name(cert));
+	info->subject = ssl_cert_common_name(X509_get_subject_name(cert));
+	BIGNUM *serial = ASN1_INTEGER_to_BN(X509_get_serialNumber(cert), NULL);
+	if (serial != NULL)
+		info->serial = BN_bn2hex(serial);
+	BN_free(serial);
+	if (info->issuer == NULL || info->subject == NULL ||
+	    info->serial == NULL)
+		return -1;
+	/* BN_bn2hex pads nonzero numbers to an even number of digits. */
+	char *digits = info->serial + (info->serial[0] == '-');
+	if (digits[0] == '0' && digits[1] != '\0')
+		memmove(digits, digits + 1, strlen(digits));
+	return 0;
+}
+
+/** Parse the entire bundle in a coio worker. */
+static ssize_t
+ssl_cert_info_parse_f(va_list ap)
+{
+	const char *data = va_arg(ap, const char *);
+	size_t size = va_arg(ap, size_t);
+	struct ssl_cert_info **out = va_arg(ap, struct ssl_cert_info **);
+	struct ssl_cert_info *head = NULL;
+	struct ssl_cert_info **tail = &head;
+	const char *reason;
+	ERR_clear_error();
+	ASN1_TIME *epoch = ASN1_TIME_set(NULL, 0);
+	if (epoch == NULL)
+		goto invalid;
+	bool in_dump = false;
+	while (size > 0) {
+		if (isspace((unsigned char)*data)) {
+			++data;
+			--size;
+			continue;
+		}
+		/* System CA bundles may include X.509 text before a PEM. */
+		if (size >= 12 && memcmp(data, "Certificate:", 12) == 0)
+			in_dump = true;
+		if (*data == '#' || (in_dump && *data != '-') ||
+		    (size >= 4 && memcmp(data, "=== ", 4) == 0)) {
+			const char *nl = memchr(data, '\n', size);
+			if (nl == NULL)
+				break;
+			size -= nl + 1 - data;
+			data = nl + 1;
+			continue;
+		}
+		in_dump = false;
+		X509 *cert = ssl_cert_read(&data, &size);
+		if (cert == NULL)
+			goto invalid;
+		struct ssl_cert_info *info = OPENSSL_zalloc(sizeof(*info));
+		if (info == NULL) {
+			diag_set(OutOfMemory, sizeof(*info), "OPENSSL_zalloc",
+				 "ssl_cert_info");
+			X509_free(cert);
+			goto fail;
+		}
+		*tail = info;
+		tail = &info->next;
+		int rc = ssl_cert_info_create(info, cert, epoch);
+		X509_free(cert);
+		if (rc != 0)
+			goto invalid;
+		/* Even distinct certificates can share the same labels. */
+		for (struct ssl_cert_info *p = head; p != info; p = p->next) {
+			if (p->not_after == info->not_after &&
+			    strcmp(p->serial, info->serial) == 0 &&
+			    strcmp(p->issuer, info->issuer) == 0 &&
+			    strcmp(p->subject, info->subject) == 0) {
+				diag_set(SSLError, "Duplicate certificate "
+					 "labels in PEM bundle");
+				goto fail;
+			}
+		}
+	}
+	if (head == NULL || in_dump)
+		goto invalid;
+	ASN1_TIME_free(epoch);
+	*out = head;
+	return 0;
+invalid:
+	/* Keep the worker ID from OpenSSL's error stack out of alerts. */
+	reason = ERR_reason_error_string(ERR_peek_last_error());
+	ERR_clear_error();
+	diag_set(SSLError, "Error loading SSL certificate bundle%s%s",
+		 reason == NULL ? "" : ": ", reason == NULL ? "" : reason);
+fail:
+	ASN1_TIME_free(epoch);
+	ssl_cert_info_delete(head);
+	/* A negative result is reserved for coio_call allocation failure. */
+	return 1;
+}
+
+struct ssl_cert_info *
+ssl_cert_info_parse(const char *data, size_t size)
+{
 	if (size > INT_MAX) {
 		diag_set(IllegalParams, "SSL certificate is too large");
-		return -1;
+		return NULL;
 	}
-	BIO *bio = BIO_new_mem_buf(data, (int)size);
-	if (bio == NULL) {
-		diag_set(SSLError, "Error creating SSL certificate BIO");
-		return -1;
-	}
-	X509 *cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
-	if (cert == NULL) {
-		diag_set(SSLError, "Error loading SSL certificate");
-		BIO_free(bio);
-		return -1;
-	}
-	time_t now = time(NULL);
-	if (now == (time_t)-1) {
-		diag_set(SSLError, "Failed to get current time");
-		X509_free(cert);
-		BIO_free(bio);
-		return -1;
-	}
-	ASN1_TIME *asn1_now = ASN1_TIME_set(NULL, now);
-	if (asn1_now == NULL) {
-		diag_set(SSLError, "Failed to convert current time to ASN.1");
-		X509_free(cert);
-		BIO_free(bio);
-		return -1;
-	}
-	int days;
-	int seconds;
-	if (ASN1_TIME_diff(&days, &seconds, asn1_now,
-			   X509_get0_notAfter(cert)) != 1) {
-		diag_set(SSLError, "Invalid expiry time in SSL certificate");
-		ASN1_TIME_free(asn1_now);
-		X509_free(cert);
-		BIO_free(bio);
-		return -1;
-	}
-	*timestamp = (int64_t)now + (int64_t)days * 24 * 60 * 60 + seconds;
-	ASN1_TIME_free(asn1_now);
-	X509_free(cert);
-	BIO_free(bio);
-	return 0;
+	struct ssl_cert_info *head = NULL;
+	if (coio_call(ssl_cert_info_parse_f, data, size, &head) < 0)
+		diag_set(OutOfMemory, sizeof(struct coio_task), "calloc",
+			 "coio_call");
+	return head;
 }
 
 /**
