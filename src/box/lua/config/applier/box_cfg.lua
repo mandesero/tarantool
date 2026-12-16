@@ -3,6 +3,7 @@ local log = require('internal.config.utils.log')
 local instance_config = require('internal.config.instance_config')
 local snapshot = require('internal.config.utils.snapshot')
 local metrics_utils = require('internal.config.utils.metrics')
+local ssl_certificate = require('internal.ssl_certificate')
 local schedule_task = fiber._internal.schedule_task
 local version = require('version')
 local clock = require('clock')
@@ -119,6 +120,16 @@ local pending_reconnect
 
 -- The fiber doing the pending reconnect.
 local reconnect_fiber
+
+ssl_certificate.register_discovery('replication', function(config, records)
+    if config == nil or config._configdata_applied == nil then
+        return
+    end
+    -- A deferred reconnect leaves the old URIs in box.cfg.replication.
+    local peers = pending_reconnect and pending_reconnect.replication or
+                  box.cfg.replication
+    ssl_certificate.add_uris(records, peers, 'replication')
+end)
 
 -- The URI to connect to the instance and its own SSL certificates.
 local function peer_endpoint(configdata, name)

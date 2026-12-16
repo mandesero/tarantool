@@ -82,7 +82,7 @@ local function new_fake_config()
         end
         if path == 'iproto.ssl.ssl_cert' then
             return state.current_cert
-        else
+        elseif path ~= 'iproto.ssl.ca_file' then
             error('unexpected CE configuration path: ' .. path)
         end
     end
@@ -142,7 +142,7 @@ end
 g.test_checker_failure_recovery = function()
     local ssl_certificate, state = apply_fake_config()
     state.fail_discovery = true
-    t.assert_not(ssl_certificate._check_noexcept())
+    ssl_certificate._check_noexcept()
     local _, alert = next(state.alert_values)
     t.assert_equals(alert.type, 'warn')
     state.fail_discovery = false
@@ -183,6 +183,51 @@ g.test_discovery_registration = function()
     local _, alert = next(state.alert_values)
     t.assert_equals(alert.path, fio.abspath(MISSING_CERT))
     t.assert_equals(alert.components, {'second'})
+end
+
+g.test_registration_changes_wait_for_next_cycle = function()
+    local checker = apply_fake_config()
+    local path = fio.abspath(MISSING_CERT)
+    checker.register_discovery('first', function()
+        checker.unregister_discovery('second')
+        checker.register_discovery('second', function(_, records, add)
+            add(records, path, 'new')
+        end)
+    end)
+    checker.register_discovery('second', function(_, records, add)
+        add(records, path, 'old')
+    end)
+    t.assert_equals(checker._discover()[path].components, {old = true})
+    t.assert_equals(checker._discover()[path].components, {new = true})
+end
+
+g.test_reload_from_discovery = function()
+    local checker, state = apply_fake_config()
+    local calls = 0
+    checker.register_discovery('application:reload', function()
+        calls = calls + 1
+        state.current_cert = MISSING_CERT
+        checker.apply(state.config)
+    end)
+    checker._check()
+    t.helpers.retrying({}, function()
+        local _, alert = next(state.alert_values)
+        t.assert_equals(alert.path, fio.abspath(MISSING_CERT))
+    end)
+    t.assert_equals(calls, 1)
+end
+
+g.test_discovery_isolation = function()
+    local checker, state = apply_fake_config()
+    checker.register_discovery('broken', function(_, records, add)
+        add(records, MISSING_CERT, 'test')
+        error('injected discovery failure')
+    end)
+    checker._check_noexcept()
+    t.assert_not_equals(next(state.alert_values), nil)
+    checker.unregister_discovery('broken')
+    t.assert(checker._check_noexcept())
+    t.assert_equals(state.alert_values, {})
 end
 
 g.test_discovery_registration_rejects_duplicate = function()
@@ -415,6 +460,9 @@ g.test_checks_are_serialized = function()
     local calls = 0
     local get = state.config.get
     function state.config:get(path)
+        if path ~= 'iproto.ssl.ssl_cert' then
+            return get(self, path)
+        end
         calls = calls + 1
         if calls == 1 then
             started:put(true)

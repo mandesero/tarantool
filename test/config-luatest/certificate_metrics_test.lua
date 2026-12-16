@@ -1,9 +1,11 @@
 -- tags: parallel
 
+local aboard = require('internal.config.utils.aboard')
 local digest = require('digest')
 local fiber = require('fiber')
 local fio = require('fio')
 local t = require('luatest')
+local certificates = require('certificates')
 local checker_module = require('internal.ssl_certificate')
 local helpers = require('test.config-luatest.helpers')
 
@@ -32,6 +34,7 @@ g.before_each(function(g)
 end)
 
 g.after_each(function(g)
+    certificates.unregister('certificate-metrics-test')
     fio.rmtree(g.dir)
 end)
 
@@ -105,6 +108,24 @@ g.test_short_serial_numbers = function()
     end
 end
 
+g.test_application_registration = function()
+    local name = 'certificate-metrics-test'
+    local paths = {cert}
+    local function source() return paths end
+    certificates.register(name, source)
+    local records = checker_module._discover()
+    t.assert(records[fio.abspath(cert)].components[name])
+    for _, invalid in ipairs({{cert, ''}, 'not a path list'}) do
+        paths = invalid
+        local records, failures = checker_module._discover()
+        t.assert(failures['application:' .. name])
+        local record = records[fio.abspath(cert)]
+        t.assert_not(record and record.components[name])
+    end
+    t.assert(certificates.unregister(name))
+    t.assert_not(certificates.unregister(name))
+end
+
 g.test_reject_entire_invalid_bundle = function()
     local pem = read(cert)
     local truncated = pem:match('^(.-)\n%-+END CERTIFICATE')
@@ -126,4 +147,211 @@ g.test_reject_entire_invalid_bundle = function()
         t.assert_str_contains(tostring(err), 'Error loading SSL certificate')
         t.assert_not_str_contains(tostring(err), '\n')
     end
+end
+
+local function configured(cconfig, config, previous_cert)
+    local cluster_config = require('internal.config.cluster_config')
+    local configdata = require('internal.config.configdata')
+    cluster_config:validate(cconfig)
+    local iconfig = cluster_config:instantiate(cconfig, 'i-001')
+    if config == nil then
+        config = {_instance_name = 'i-001', _aboard = aboard.new()}
+        setmetatable(config, getmetatable(require('config')))
+        function config:_set_status_based_on_alerts() end
+    end
+    -- Let the appliers resolve peers without opening connections.
+    local saved_box_cfg = box.cfg
+    local loaded, vshard = package.loaded.vshard, _G.vshard
+    box.cfg = function(cfg) box.cfg = cfg end
+    package.loaded.vshard = {
+        consts = {VERSION = '0.1.41'},
+        router = {cfg = function() end},
+    }
+    local ok, records, failures = pcall(function()
+        config._configdata = configdata.new(iconfig, cconfig, 'i-001')
+        require('internal.config.applier.box_cfg').apply(config)
+        require('internal.config.applier.sharding').stage_2.apply(config)
+        function config._configdata:sharding()
+            error('Certificate discovery rebuilt the sharding configuration')
+        end
+        if previous_cert ~= nil then
+            -- A later applier can still fail before publication.
+            local previous = checker_module._discover()
+            t.assert(previous[previous_cert].components.sharding)
+        end
+        config._configdata_applied = config._configdata
+        checker_module.apply(config)
+        return checker_module._discover()
+    end)
+    box.cfg = saved_box_cfg
+    package.loaded.vshard, _G.vshard = loaded, vshard
+    local health = require('internal.healthcheck')
+    health.remove_health_check('vshard.router', {if_exists = true})
+    t.assert(ok, tostring(records))
+    t.assert_equals(failures, {})
+    return records, config
+end
+
+g.test_replication_and_sharding_inventory = function(g)
+    local function fixture(name)
+        local path = fio.pathjoin(g.dir, name .. '.pem')
+        write(path, read(cert2))
+        return path
+    end
+    local peer_ca = fixture('peer-ca')
+    local storage_cert = fixture('storage')
+    local storage_ca = fixture('storage-ca')
+    local ignored = fixture('remote-global')
+    local cconfig = {
+        iproto = {ssl = {ssl_cert = cert, ca_file = ca}},
+        groups = {g = {replicasets = {
+            r1 = {sharding = {roles = {'router'}}, instances = {
+                ['i-001'] = {
+                    database = {mode = 'rw'},
+                    iproto = {listen = {{uri = 'localhost:3301'}}},
+                },
+                ['i-002'] = {iproto = {advertise = {peer = {
+                    uri = 'localhost:3302', params = {
+                        transport = 'ssl', ssl_cert_file = cert2,
+                        ssl_ca_file = peer_ca,
+                    },
+                }}}},
+                ['i-003'] = {iproto = {listen = {{
+                    uri = 'localhost:3303', params = {transport = 'ssl'},
+                }}}},
+            }},
+            r2 = {sharding = {roles = {'storage'}}, instances = {storage = {
+                iproto = {
+                    ssl = {ssl_cert = ignored, ca_file = ignored},
+                    advertise = {
+                        peer = {uri = 'localhost:3304'},
+                        sharding = {uri = 'localhost:3304', params = {
+                            transport = 'ssl', ssl_cert_file = storage_cert,
+                            ssl_ca_file = storage_ca,
+                        }},
+                    },
+                },
+            }}},
+        }}},
+    }
+    local records, config = configured(cconfig)
+    t.assert(records[fio.abspath(cert)].components.iproto)
+    t.assert(records[fio.abspath(ca)].components.iproto)
+    t.assert(records[fio.abspath(cert)].components.replication)
+    t.assert(records[fio.abspath(ca)].components.replication)
+    t.assert(records[fio.abspath(cert2)].components.replication)
+    t.assert(records[peer_ca].components.replication)
+    t.assert(records[storage_cert].components.sharding)
+    t.assert(records[storage_ca].components.sharding)
+    t.assert_equals(records[ignored], nil)
+
+    local replicasets = cconfig.groups.g.replicasets
+    local advertise = replicasets.r2.instances.storage.iproto.advertise
+    local new_cert = fixture('storage-new')
+    advertise.sharding.params.ssl_cert_file = new_cert
+    records = configured(cconfig, config, storage_cert)
+    t.assert_equals(records[storage_cert], nil)
+    t.assert(records[new_cert].components.sharding)
+
+    replicasets.r1.instances['i-002'] = nil
+    replicasets.r1.sharding = nil
+    records = configured(cconfig, config, new_cert)
+    for _, path in ipairs({cert2, peer_ca, new_cert, storage_ca}) do
+        t.assert_equals(records[fio.abspath(path)], nil)
+    end
+    t.assert(records[fio.abspath(cert)].components.replication)
+    t.assert(records[fio.abspath(ca)].components.replication)
+
+    cconfig.replication = {peers = {}}
+    records = configured(cconfig, config)
+    t.assert_equals(records[fio.abspath(cert)].components.replication, nil)
+    t.assert_equals(records[fio.abspath(ca)].components.replication, nil)
+end
+
+g.test_connpool_certificates = function(g)
+    local dir = fio.abspath(cert_dir)
+    local missing = fio.pathjoin(g.dir, 'missing.crt')
+    local client = fio.pathjoin(dir, 'client.crt')
+    local function peer(socket, params)
+        return {iproto = {advertise = {peer = {uri = socket, params = params}}}}
+    end
+    local socket = 'unix/:./ssl.iproto'
+    helpers.success_case(g, {
+        options = {
+            ['connpool.idle_timeout'] = 1,
+            ['config.context.broken'] =
+                'ssl.iproto?transport=ssl&ssl_ca_file=' .. missing,
+            ['iproto.listen'] = {
+                {uri = 'unix/:./instance-001.iproto'},
+                {uri = socket, params = {
+                    transport = 'ssl', ssl_cert_file = fio.abspath(cert),
+                    ssl_key_file = fio.pathjoin(dir, 'server.key'),
+                }},
+            },
+            ['groups.group-001.replicasets.r2.instances'] = {
+                online = peer(socket, {
+                    transport = 'ssl', ssl_ca_file = fio.abspath(ca),
+                }),
+                offline = peer('unix/:./absent.iproto', {
+                    transport = 'ssl', ssl_cert_file = client,
+                    ssl_key_file = fio.pathjoin(dir, 'client.key'),
+                }),
+                broken = peer('unix/:./{{ context.broken }}'),
+            },
+        },
+        verify_args = {fio.abspath(ca), client, missing},
+        verify = function(ca, client, missing)
+            local pool = require('experimental.connpool')
+            local checker = require('internal.ssl_certificate')
+            local files = checker._discover
+            t.assert_equals(files()[ca], nil)
+            t.assert_equals(files()[client], nil)
+            t.assert_equals(files()[missing], nil)
+            t.assert_error_msg_contains('Unable to connect', pool.connect,
+                                        'broken')
+            t.assert_items_equals(pool.filter({instances = {
+                'online', 'offline',
+            }}), {'online'})
+            t.assert(files()[ca].components.connpool)
+            t.assert(files()[client].components.connpool)
+            t.assert(files()[missing].components.connpool)
+            t.helpers.retrying({}, function()
+                t.assert_equals(files()[ca], nil)
+                t.assert_equals(files()[client], nil)
+                t.assert_equals(files()[missing], nil)
+            end)
+        end,
+    })
+end
+
+g.test_real_explicit_replication_inventory = function()
+    local records = configured({
+        iproto = {ssl = {ssl_cert = cert, ca_file = ca}},
+        replication = {peers = {
+            'localhost:3302?transport=ssl&ssl_cert_file=' .. cert2 ..
+                '&ssl_ca_file=' .. ca,
+            'localhost:3303?ssl_cert_file=' .. cert,
+        }},
+        groups = {g = {replicasets = {
+            r1 = {instances = {['i-001'] = {}}},
+        }}},
+    })
+    t.assert(records[fio.abspath(cert2)].components.replication)
+    t.assert(records[fio.abspath(ca)].components.replication)
+    t.assert_equals(records[fio.abspath(cert)].components.replication, nil)
+
+    -- box.cfg() also accepts a single URI record or a comma-separated list.
+    local saved_box_cfg = box.cfg
+    box.cfg = {
+        listen = {uri = 'localhost:3301', params = {
+            transport = 'ssl', ssl_cert_file = cert2,
+        }},
+        replication = 'localhost:3302,localhost:3303?transport=ssl' ..
+                      '&ssl_ca_file=' .. ca,
+    }
+    local records, failures = checker_module._discover()
+    box.cfg = saved_box_cfg
+    t.assert_equals(failures, {})
+    t.assert(records[fio.abspath(cert2)].components.iproto)
+    t.assert(records[fio.abspath(ca)].components.replication)
 end

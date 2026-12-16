@@ -4,6 +4,7 @@ local config = require('config')
 local checks = require('checks')
 local fun = require('fun')
 local netbox = require('net.box')
+local ssl_certificate = require('internal.ssl_certificate')
 
 local WATCHER_DELAY = 0.1
 local WATCHER_TIMEOUT = 10
@@ -40,8 +41,21 @@ function pool_methods._unused_connection_watchdog_step(self)
         if until_deadline <= 0 then
             table.insert(conns_to_close, conn)
             self._connections[name] = nil
+            if conn._ssl_files ~= nil then
+                ssl_certificate.request_check()
+            end
         elseif until_deadline < until_next_deadline then
             until_next_deadline = until_deadline
+        end
+    end
+
+    for name, attempt in pairs(self._failed_ssl) do
+        local remaining = attempt.deadline - now
+        if remaining <= 0 then
+            self._failed_ssl[name] = nil
+            ssl_certificate.request_check()
+        else
+            until_next_deadline = math.min(until_next_deadline, remaining)
         end
     end
 
@@ -56,7 +70,9 @@ function pool_methods._unused_connection_watchdog_loop(self)
     while true do
         local until_next_deadline = self:_unused_connection_watchdog_step()
 
-        if until_next_deadline == math.huge then
+        -- Another fiber can wake us while conn:close() yields.
+        if until_next_deadline == math.huge and
+           not self._unused_connection_watchdog.fired then
             break
         end
 
@@ -120,7 +136,8 @@ function pool_methods._failed_connection_watchdog_step(self)
         }
 
         if not is_connection_valid(old_conn, opts) then
-            local new_conn = self:connect(instance_name, opts)
+            -- net.box.connect() may fail before returning a connection.
+            local new_conn = self:connect(instance_name, opts) or old_conn
             new_conn._reconnect = now + RECONNECT_AFTER
             if until_next_reconnect > RECONNECT_AFTER then
                 until_next_reconnect = RECONNECT_AFTER
@@ -165,6 +182,47 @@ function pool_methods.get_connection(self, instance_name)
     return self._connections[instance_name]
 end
 
+-- Keep only paths from the URI passed to net.box, never its credentials.
+local function track_ssl_files(self, name, uri, conn, explicit)
+    local files
+    -- Variable substitution can introduce a query string.
+    if uri.params ~= nil or uri.uri:find('?', 1, true) then
+        local cert, ca = ssl_certificate.uri_paths(uri)
+        -- Recheck on failure or recovery even if the paths are unchanged.
+        if cert ~= nil or ca ~= nil then
+            files = {cert = cert, ca = ca, failed = conn == nil}
+        end
+    end
+    local old = self._connections[name]
+    local failed = self._failed_ssl[name]
+    self._failed_ssl[name] = nil
+    -- On a failed reconnect the old connection retains its deadline.
+    if conn == nil and old ~= nil and
+       not is_connection_valid(old, old.opts) then
+        conn = old
+    end
+    local previous = failed and failed._ssl_files
+    if conn ~= nil then
+        previous = old and old._ssl_files
+        conn._ssl_files = files
+    elseif files ~= nil then
+        -- Without a connection, track the attempt until the idle timeout.
+        self._failed_ssl[name] = {
+            _ssl_files = files,
+            deadline = clock.monotonic() + self._idle_timeout,
+        }
+        self:_unused_connection_watchdog_wake()
+    end
+    -- An explicit retry can load a new certificate even if the peer is down.
+    if (explicit and files ~= nil) or (failed ~= nil and conn ~= nil) or
+       not table.equals(previous, files) then
+        ssl_certificate.request_check()
+    elseif files ~= nil and conn ~= nil and conn ~= old then
+        -- Files may have been replaced in place since the last check.
+        conn:on_connect(ssl_certificate.request_check)
+    end
+end
+
 --- Connect to an instance or receive a cached connection by
 --- name.
 ---
@@ -195,6 +253,8 @@ function pool_methods.connect(self, instance_name, opts)
             fetch_schema = opts.fetch_schema,
         }
         local ok, res = pcall(netbox.connect, uri, conn_opts)
+        track_ssl_files(self, instance_name, uri, ok and res or nil,
+                        opts.ttl == math.huge)
         if not ok then
             local msg = 'Unable to connect to instance %q: %s'
             return nil, msg:format(instance_name, res.message)
@@ -349,6 +409,7 @@ end
 local function create_pool()
     return setmetatable({
         _connections = {},
+        _failed_ssl = {},
         _connection_mode_update_cond = fiber.cond(),
 
         -- Unused connection management
@@ -372,6 +433,20 @@ end
 -- }}} Basic instance connection pool
 
 local pool = create_pool()
+
+ssl_certificate.register_discovery('connpool', function(_, records, add)
+    local function collect(entries)
+        for _, entry in pairs(entries) do
+            local files = entry._ssl_files
+            if files ~= nil then
+                add(records, files.cert, 'connpool')
+                add(records, files.ca, 'connpool')
+            end
+        end
+    end
+    collect(pool._connections)
+    collect(pool._failed_ssl)
+end)
 
 local function set_idle_timeout(idle_timeout)
     pool:set_idle_timeout(idle_timeout)

@@ -3,6 +3,7 @@ local expression = require('internal.config.utils.expression')
 local health = require('internal.healthcheck')
 local log = require('internal.config.utils.log')
 local loaders = require('internal.loaders')
+local ssl_certificate = require('internal.ssl_certificate')
 _G.vshard = nil
 
 -- Watcher which will create all the necessary functions.
@@ -110,6 +111,29 @@ local function check_vshard(config)
     end)
 end
 
+-- A later applier may fail, leaving the previous configuration in effect.
+local ssl_files = setmetatable({}, {__mode = 'k'})
+
+local function collect_ssl_files(sharding)
+    local files = {}
+    for _, replicaset in pairs(sharding) do
+        for _, replica in pairs(replicaset.replicas) do
+            ssl_certificate.add_uris(files, {replica.uri}, 'sharding')
+        end
+    end
+    return files
+end
+
+ssl_certificate.register_discovery('sharding', function(config, records)
+    local files = ssl_files[config._configdata_applied]
+    if type(files) == 'string' then
+        error(files, 0)
+    end
+    for path, record in pairs(files or {}) do
+        records[path] = record
+    end
+end)
+
 local function apply(config)
     local configdata = config._configdata
     local is_storage, is_router = get_vshard_roles(configdata)
@@ -121,6 +145,8 @@ local function apply(config)
     -- the sharding.stage_1 applier.
     _G.vshard = loaders.require_first('vshard', 'vshard-ee')
     local cfg = configdata:sharding()
+    local ok, files = pcall(collect_ssl_files, cfg.sharding)
+    ssl_files[configdata] = ok and files or tostring(files)
     if is_storage then
         -- Start a watcher which will create all the necessary functions.
         if watcher == nil then

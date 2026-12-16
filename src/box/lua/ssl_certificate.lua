@@ -5,6 +5,7 @@ local digest = require('digest')
 local fiber = require('fiber')
 local fio = require('fio')
 local log = require('log')
+local uri = require('uri')
 
 local CHECK_INTERVAL = 12 * 60 * 60
 local EXPIRY_WARNING_PERIOD = 30 * 24 * 60 * 60
@@ -38,6 +39,24 @@ end
 
 local function alert_key(path)
     return 'certificate_' .. digest.sha256_hex(path):sub(1, 16)
+end
+
+local function certificate_paths(parsed)
+    local params = parsed and parsed.params
+    if params ~= nil and scalar(params.transport) == 'ssl' then
+        return scalar(params.ssl_cert_file), scalar(params.ssl_ca_file)
+    end
+end
+
+local function add_uris(records, endpoints, component)
+    if endpoints == nil then
+        return
+    end
+    for _, parsed in ipairs(assert(uri.parse_many(endpoints))) do
+        local cert, ca = certificate_paths(parsed)
+        add(records, cert, component)
+        add(records, ca, component)
+    end
 end
 
 local function read_expiration(path)
@@ -101,10 +120,10 @@ local function new(opts)
     local alert_keys = {}
     local CHECKER_ALERT_KEY = 'checker_failure'
 
-    local function discover()
+    local function discover(pool_only)
         local records = {}
-        opts.discover(config, records, add)
-        return records
+        local failures = opts.discover(config, records, add, pool_only)
+        return records, failures or {}
     end
 
     local function update_alert(path, record, expiration, err, now)
@@ -137,13 +156,29 @@ local function new(opts)
     end
 
     local check_lock = fiber.channel(1)
+    local checking
+    local next_check = 0
 
     local function check_impl(now)
         checks('?number')
-        local records = discover()
+        -- Pool activity must not postpone the periodic full check.
+        local pool_only = checking == checker_fiber and
+                          clock.monotonic() < next_check
+        if not pool_only then
+            next_check = clock.monotonic() + CHECK_INTERVAL
+        end
+        local records, failures = discover(pool_only)
         now = now or clock.time()
         local next_alert_keys = {}
         local alerts_changed = false
+        for name, err in pairs(failures) do
+            local key = 'discovery_' .. digest.sha256_hex(name)
+            next_alert_keys[key] = true
+            alerts_changed = alerts:set(key, {
+                message = ('Unable to discover SSL certificates from %q: %s')
+                    :format(name, err),
+            }) or alerts_changed
+        end
         for path, record in pairs(records) do
             local expiration, err = read_expiration(path)
             local key, changed = update_alert(path, record, expiration, err,
@@ -166,7 +201,9 @@ local function new(opts)
 
     local function check(now)
         check_lock:put(true)
+        checking = fiber.self()
         local ok, err = pcall(check_impl, now)
+        checking = nil
         check_lock:get()
         if not ok then
             error(err, 0)
@@ -204,10 +241,28 @@ local function new(opts)
         return false
     end
 
+    -- Coalesce changes and process them outside the caller's fiber.
+    local refresh = fiber.channel(1)
+    local function request_check(reason)
+        if checker_fiber == nil then
+            return
+        end
+        if reason == 'registration' then
+            -- A source can register itself on every check.
+            if checking == fiber.self() then
+                return
+            end
+            next_check = 0
+        end
+        if not refresh:is_full() then
+            refresh:put(true)
+        end
+    end
+
     local function checker_loop()
         fiber.name(opts.fiber_name or 'ssl_certificate.checker')
         while true do
-            fiber.sleep(CHECK_INTERVAL)
+            refresh:get(math.max(0, next_check - clock.monotonic()))
             check_noexcept()
         end
     end
@@ -221,11 +276,17 @@ local function new(opts)
     local function apply(config_module)
         checks('table')
         config = config_module
+        -- An application callback can reload the configuration. Refresh
+        -- built-in sources afterwards without invoking the callback again.
+        if checking == fiber.self() then
+            request_check()
+            return
+        end
         if alerts == nil then
             alerts = opts.new_alerts(config)
         end
-        check_noexcept()
         start_checker()
+        check_noexcept()
     end
 
     return {
@@ -233,6 +294,7 @@ local function new(opts)
         _check = check,
         _check_noexcept = check_noexcept,
         _discover = discover,
+        request_check = request_check,
         _read_expiration = read_expiration,
         _constants = {
             check_interval = CHECK_INTERVAL,
@@ -243,12 +305,40 @@ local function new(opts)
 end
 
 local discoveries = {}
+local sources
 local checker = new({
     fiber_name = 'ssl_certificate.config',
-    discover = function(config, records, add_certificate)
-        for _, discovery in ipairs(discoveries) do
-            discovery.callback(config, records, add_certificate)
+    discover = function(config, records, add_certificate, pool_only)
+        local failures = {}
+        -- A callback can replace itself. Keep its result and the source
+        -- list from the same cycle until the next full check.
+        if not pool_only then
+            sources = table.copy(discoveries)
         end
+        for _, source in ipairs(sources) do
+            -- An application callback can open a connection. Calling it
+            -- on eviction would immediately recreate the same connection.
+            local paths, err = source.paths, source.err
+            if not pool_only or paths == nil then
+                paths = {}
+                local ok, result = pcall(source.callback, config, paths,
+                                         add_certificate)
+                err = not ok and tostring(result) or nil
+                if source.name:startswith('application:') then
+                    source.paths, source.err = paths, err
+                end
+            end
+            if err == nil then
+                for path, record in pairs(paths) do
+                    for component in pairs(record.components) do
+                        add_certificate(records, path, component)
+                    end
+                end
+            else
+                failures[source.name] = err
+            end
+        end
+        return failures
     end,
     new_alerts = function(config)
         return config:new_alerts_namespace('ssl_certificate')
@@ -289,8 +379,18 @@ end
 
 checker.register_discovery('iproto', function(config, records, add_certificate)
     add_certificate(records, config:get('iproto.ssl.ssl_cert'), 'iproto')
+    add_certificate(records, config:get('iproto.ssl.ca_file'), 'iproto')
+    if config._configdata_applied ~= nil then
+        add_uris(records, box.cfg.listen, 'iproto')
+    end
 end)
 
 checker.new = new
+checker.add_uris = add_uris
+checker.uri_paths = function(endpoint)
+    -- The working directory may change before connpool's next check.
+    local cert, ca = certificate_paths(uri.parse(endpoint))
+    return cert and fio.abspath(cert), ca and fio.abspath(ca)
+end
 
 return checker
