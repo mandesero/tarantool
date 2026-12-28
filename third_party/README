@@ -97,4 +97,7 @@ Copy these files into third_party/vsag with their paths intact:
     src/impl/pruning_strategy.cpp
     src/impl/searcher/basic_searcher.cpp
 
-Update the revision here and in extra/dependencies.yaml.
+Reapply the transactional storage patch to the dense NSW path. Check
+upstream changes to insertion, pruning and KNN traversal against the
+storage and search contracts in third_party/vsag/README.md.
+Update the revision here, in that README and in extra/dependencies.yaml.

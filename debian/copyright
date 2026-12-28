@@ -227,6 +227,7 @@ License: Apache-2.0
 
 Files: third_party/vsag/*
 Copyright: 2024-present, the vsag project
+           2026, Tarantool AUTHORS
 License: Apache-2.0
 
 Files: third_party/zstd/*
