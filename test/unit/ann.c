@@ -1248,7 +1248,10 @@ test_snapshot_write_failure(const char *backend_name)
 int
 main(void)
 {
-	plan(24);
+	plan(25);
+	const struct ann_backend_ops *ops = ann_backend_default();
+	ok(ops != NULL && ops == ann_backend_find(EXPECTED_BACKEND),
+	   "select %s as the default graph backend", EXPECTED_BACKEND);
 	test_numeric();
 	test_search_control();
 	test_validation();

@@ -859,6 +859,14 @@ add_dependencies(build_bundled_libs cdt)
 include(BuildUSearch)
 install(FILES "${PROJECT_SOURCE_DIR}/third_party/vsag/LICENSE"
         DESTINATION ${CMAKE_INSTALL_DATADIR}/tarantool/licenses RENAME vsag)
+
+set(VECTOR_INDEX_BACKEND "usearch" CACHE STRING
+    "Graph backend for memtx VECTOR indexes (usearch or hgraph)")
+set_property(CACHE VECTOR_INDEX_BACKEND PROPERTY STRINGS usearch hgraph)
+if(NOT VECTOR_INDEX_BACKEND MATCHES "^(usearch|hgraph)$")
+    message(FATAL_ERROR "VECTOR_INDEX_BACKEND must be usearch or hgraph")
+endif()
+
 include(BuildMisc)
 libmisc_build()
 add_dependencies(build_bundled_libs misc)

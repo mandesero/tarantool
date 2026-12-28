@@ -1,5 +1,10 @@
 # VSAG HGraph
 
+Configure Tarantool with `-DVECTOR_INDEX_BACKEND=hgraph` to use HGraph
+for all memtx VECTOR indexes. The default is `usearch`. Both backends
+use the same index definition and build graphs from tuples on recovery.
+Changing the backend can change approximate search results.
+
 The source is adapted from
 [VSAG v1.1.0](https://github.com/antgroup/vsag/tree/v1.1.0)
 at commit `e18db3eb05b645b26a122c34196bd1af58a1c778` under Apache 2.0.

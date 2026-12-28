@@ -27,3 +27,9 @@ ann_backend_find(const char *name)
 		return &ann_hgraph_ops;
 	return NULL;
 }
+
+const struct ann_backend_ops *
+ann_backend_default(void)
+{
+	return ann_backend_find(ANN_DEFAULT_BACKEND);
+}

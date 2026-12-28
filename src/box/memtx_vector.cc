@@ -451,7 +451,7 @@ vector_index_now_ns(void *ctx)
 	return clock_monotonic64();
 }
 
-/** Cancellation is safe to check in a USearch noexcept traversal. */
+/** Cancellation is safe to check in a noexcept graph traversal. */
 static bool
 vector_index_should_stop(void *ctx)
 {
@@ -1715,7 +1715,7 @@ memtx_vector_index_new(struct memtx_engine *memtx, struct index_def *def)
 	struct memtx_vector_index *index =
 		(struct memtx_vector_index *)xcalloc(1, sizeof(*index));
 	/* Default implementation for the HNSW algorithm. */
-	index->ops = ann_backend_find("usearch");
+	index->ops = ann_backend_default();
 	assert(index->ops != NULL);
 	rlist_create(&index->generations);
 	ann_quota_memory_create(&index->read_view_memory, &memtx->quota);

@@ -8,8 +8,11 @@ set_target_properties(ann_usearch PROPERTIES CXX_STANDARD 20
 target_link_libraries(ann_usearch PRIVATE USearch::USearch PUBLIC ann)
 
 add_library(ann_backends STATIC ann_registry.c)
+target_compile_definitions(ann_backends PRIVATE
+                           ANN_DEFAULT_BACKEND="${VECTOR_INDEX_BACKEND}")
 target_link_libraries(ann_backends ann_usearch ann)
 
 add_library(ann_test_backends STATIC ann_registry.c ann_flat.c)
-target_compile_definitions(ann_test_backends PRIVATE ENABLE_ANN_FLAT)
+target_compile_definitions(ann_test_backends PRIVATE ENABLE_ANN_FLAT
+                           ANN_DEFAULT_BACKEND="${VECTOR_INDEX_BACKEND}")
 target_link_libraries(ann_test_backends ann_usearch ann)

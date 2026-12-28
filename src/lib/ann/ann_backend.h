@@ -220,6 +220,10 @@ struct ann_backend_ops {
 const struct ann_backend_ops *
 ann_backend_find(const char *name);
 
+/** Return the graph backend selected at build time. */
+const struct ann_backend_ops *
+ann_backend_default(void);
+
 /** Check the deadline and cancellation, then charge one unit of work. */
 enum ann_status
 ann_search_control_step(struct ann_search_control *control);
