@@ -135,6 +135,10 @@ create_unit_test(PREFIX ann_memory
                          ${PROJECT_SOURCE_DIR}/src/box/ann_memory.c
                  LIBRARIES ann_test_backends core unit)
 
+create_unit_test(PREFIX ann_hgraph
+                 SOURCES ann_hgraph.cc
+                 LIBRARIES ann_test_backends core unit)
+
 create_unit_test(PREFIX ann_usearch
                  SOURCES ann_usearch.cc core_test_utils.c
                          ${PROJECT_SOURCE_DIR}/src/box/ann_memory.c

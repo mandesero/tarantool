@@ -4,7 +4,6 @@
  * Copyright 2026, Tarantool AUTHORS, please see AUTHORS file.
  */
 #include "lib/ann/ann_backend.h"
-#include "lib/ann/ann_usearch.h"
 #include "lib/ann/ann_vector.h"
 #include "lib/ann/ann_hnsw.h"
 #include "box/ann_memory.h"
@@ -19,6 +18,9 @@
 #define UNIT_TAP_COMPATIBLE 1
 #include "unit.h"
 #include "ann_test_utils.h"
+
+/** Graph implementation under test, fixed while snapshot readers run. */
+static const struct ann_backend_ops *graph_ops;
 
 static enum ann_status
 search(const struct ann_backend_ops *ops, struct ann_backend *backend,
@@ -77,7 +79,7 @@ test_filtered_topk(const struct ann_backend_ops *ops)
 	opts.query_dimension = 2;
 	opts.filter = &filter;
 	opts.control = &control;
-	if (ops == &ann_usearch_ops)
+	if (ops == graph_ops)
 		opts.algorithm = &algorithm;
 	float query[] = {0, 0};
 	struct ann_candidate found[10];
@@ -120,7 +122,7 @@ test_exhaustive_ordered_search(void)
 {
 	header();
 	plan(5);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	/* The 80 initial landmarks span two metric batches of up to 64. */
@@ -185,7 +187,7 @@ test_ranked_topk(void)
 	struct ann_hnsw_config hnsw = {4, 4, 1};
 	struct ann_config config = {2, ANN_L2, &hnsw};
 	struct ann_backend *backend = nullptr;
-	const auto *ops = &ann_usearch_ops;
+	const auto *ops = graph_ops;
 	is(ops->create(&config, &memory, &backend), ANN_OK, "create graph");
 	float nearest[] = {0, 0}, next[] = {1, 0};
 	struct ann_hnsw_search_opts algorithm = {
@@ -251,7 +253,7 @@ test_validation(void)
 {
 	header();
 	plan(9);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_hnsw_config options = {1, 8, 8};
@@ -290,7 +292,7 @@ test_lookup_collisions(void)
 {
 	header();
 	plan(7);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
@@ -338,7 +340,7 @@ test_destroy_pending(void)
 {
 	header();
 	plan(3);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
@@ -373,7 +375,7 @@ test_label_rollback(void)
 {
 	header();
 	plan(4);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct ann_config config = {2, ANN_L2, nullptr};
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
@@ -407,7 +409,7 @@ test_grow_with_reclaimed_slots(void)
 {
 	header();
 	plan(8);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
@@ -535,15 +537,15 @@ test_failed_insert(void)
 	struct ann_backend *backend = nullptr;
 	float first[] = {1, 0};
 	float second[] = {10, 0};
-	is(ann_usearch_ops.create(&config, &memory, &backend), ANN_OK,
+	is(graph_ops->create(&config, &memory, &backend), ANN_OK,
 	   "failure baseline creates");
-	is(insert(&ann_usearch_ops, backend, 11, first), ANN_OK,
+	is(insert(graph_ops, backend, 11, first), ANN_OK,
 	   "failure baseline first insert");
 	size_t before = baseline.calls;
-	is(insert(&ann_usearch_ops, backend, 22, second), ANN_OK,
+	is(insert(graph_ops, backend, 22, second), ANN_OK,
 	   "failure baseline second insert");
 	size_t steps = baseline.calls - before;
-	ann_usearch_ops.destroy(backend);
+	graph_ops->destroy(backend);
 	ok(owner_is_empty(&baseline), "failure baseline releases all memory");
 	bool consistent = true;
 	for (size_t point = 1; point <= steps; ++point) {
@@ -551,28 +553,28 @@ test_failed_insert(void)
 		memory = owner_memory(&owner);
 		backend = nullptr;
 		enum ann_status created =
-			ann_usearch_ops.create(&config, &memory, &backend);
+			graph_ops->create(&config, &memory, &backend);
 		fail_unless(created == ANN_OK);
-		fail_unless(insert(&ann_usearch_ops, backend, 11, first) ==
+		fail_unless(insert(graph_ops, backend, 11, first) ==
 			    ANN_OK);
 		owner.fail_at = owner.calls + point;
-		enum ann_status status = insert(&ann_usearch_ops, backend,
-						22, second);
+		enum ann_status status =
+			insert(graph_ops, backend, 22, second);
 		struct ann_candidate found[2];
 		uint32_t count = 0;
 		owner.fail_at = 0;
 		if (status != ANN_OUT_OF_MEMORY ||
-		    search(&ann_usearch_ops, backend, first, found, &count) !=
+		    search(graph_ops, backend, first, found, &count) !=
 		    ANN_OK || count != 1 || found[0].label != 11 ||
-		    !ann_usearch_ops.contains(backend, 11) ||
-		    ann_usearch_ops.contains(backend, 22))
+		    !graph_ops->contains(backend, 11) ||
+		    graph_ops->contains(backend, 22))
 			consistent = false;
 		uint64_t size;
-		ann_usearch_ops.reclaimable(backend, &size);
+		graph_ops->reclaimable(backend, &size);
 		if (size != 1 ||
-		    insert(&ann_usearch_ops, backend, 22, second) != ANN_OK)
+		    insert(graph_ops, backend, 22, second) != ANN_OK)
 			consistent = false;
-		ann_usearch_ops.destroy(backend);
+		graph_ops->destroy(backend);
 		if (!owner_is_empty(&owner))
 			consistent = false;
 		if (!consistent) {
@@ -591,7 +593,7 @@ test_search_validation(void)
 {
 	header();
 	plan(7);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
@@ -667,7 +669,7 @@ test_interrupted_search(bool ordered)
 {
 	header();
 	plan(7);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
@@ -743,7 +745,7 @@ test_failed_search(void)
 {
 	header();
 	plan(4);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner graphs = {}, requests = {};
 	struct ann_memory memory = owner_memory(&graphs);
 	struct ann_memory scratch = owner_memory(&requests);
@@ -797,7 +799,7 @@ test_interrupted_insert(void)
 {
 	header();
 	plan(3);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
@@ -871,43 +873,43 @@ test_late_cancel(void)
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
 	struct ann_backend *backend = nullptr;
-	fail_unless(ann_usearch_ops.create(&config, &memory, &backend) ==
+	fail_unless(graph_ops->create(&config, &memory, &backend) ==
 		    ANN_OK);
 	float first[] = {1, 0}, second[] = {10, 0};
-	fail_unless(insert(&ann_usearch_ops, backend, 11, first) == ANN_OK);
+	fail_unless(insert(graph_ops, backend, 11, first) == ANN_OK);
 	struct late_stop stop = {};
 	struct ann_search_control control = {};
 	control.work_limit = 100000;
 	control.should_stop = stop_at_poll;
 	control.ctx = &stop;
 	struct ann_change *change = nullptr;
-	fail_unless(prepare_insert(&ann_usearch_ops, backend, 22, second, 2,
+	fail_unless(prepare_insert(graph_ops, backend, 22, second, 2,
 				   &change) == ANN_OK);
-	is(ann_usearch_ops.apply(change, &control), ANN_OK,
+	is(graph_ops->apply(change, &control), ANN_OK,
 	   "successful graph write records every poll");
-	ann_usearch_ops.rollback(change);
-	ann_usearch_ops.finish(change);
+	graph_ops->rollback(change);
+	graph_ops->finish(change);
 	unsigned last_poll = stop.count;
 	ok(last_poll > 1, "graph construction polls after its initial check");
 
 	stop = {0, last_poll};
 	control.work_done = 0;
-	fail_unless(prepare_insert(&ann_usearch_ops, backend, 22, second, 2,
+	fail_unless(prepare_insert(graph_ops, backend, 22, second, 2,
 				   &change) == ANN_OK);
-	is(ann_usearch_ops.apply(change, &control), ANN_STOPPED,
+	is(graph_ops->apply(change, &control), ANN_STOPPED,
 	   "late cancellation restores the graph before returning");
 	size_t calls = owner.calls;
-	ann_usearch_ops.rollback(change);
-	ann_usearch_ops.finish(change);
-	ok(owner.calls == calls && !ann_usearch_ops.contains(backend, 22),
+	graph_ops->rollback(change);
+	graph_ops->finish(change);
+	ok(owner.calls == calls && !graph_ops->contains(backend, 22),
 	   "late cancellation allows allocation-free rollback");
 
 	struct ann_candidate found[2];
 	uint32_t count = 0;
-	bool restored = search(&ann_usearch_ops, backend, first, found,
+	bool restored = search(graph_ops, backend, first, found,
 			       &count) == ANN_OK &&
 		count == 1 && found[0].label == 11;
-	ann_usearch_ops.destroy(backend);
+	graph_ops->destroy(backend);
 	ok(restored && owner_is_empty(&owner),
 	   "search sees the original root and all allocations are released");
 	check_plan();
@@ -923,33 +925,33 @@ test_rollback_no_alloc(void)
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
 	struct ann_backend *backend = nullptr;
-	is(ann_usearch_ops.create(&config, &memory, &backend), ANN_OK,
+	is(graph_ops->create(&config, &memory, &backend), ANN_OK,
 	   "rollback backend creates");
 	float first[] = {1, 0};
 	float second[] = {10, 0};
-	is(insert(&ann_usearch_ops, backend, 11, first), ANN_OK,
+	is(insert(graph_ops, backend, 11, first), ANN_OK,
 	   "rollback baseline insert");
 	size_t bytes = owner.bytes, blocks = owner.blocks;
 	struct ann_change *change = nullptr;
-	is(prepare_insert(&ann_usearch_ops, backend, 22,
+	is(prepare_insert(graph_ops, backend, 22,
 			  second, 2, &change), ANN_OK,
 	   "rollback insertion prepares");
-	is(ann_usearch_ops.apply(change, nullptr), ANN_OK,
+	is(graph_ops->apply(change, nullptr), ANN_OK,
 	   "rollback insertion mutates graph");
 	struct ann_backend_stats stats;
-	ann_usearch_ops.stat(backend, &stats);
+	graph_ops->stat(backend, &stats);
 	ok(stats.live == 2 && owner.bytes > bytes && owner.blocks > blocks,
 	   "the applied change holds graph storage alongside its savepoint");
 	size_t calls = owner.calls;
 	owner.fail_at = calls + 1;
-	ann_usearch_ops.rollback(change);
-	ann_usearch_ops.rollback(change);
-	ann_usearch_ops.finish(change);
+	graph_ops->rollback(change);
+	graph_ops->rollback(change);
+	graph_ops->finish(change);
 	is(owner.calls, calls, "rollback and finish allocate nothing");
-	ann_usearch_ops.stat(backend, &stats);
+	graph_ops->stat(backend, &stats);
 	ok(stats.live == 1 && owner.bytes == bytes && owner.blocks == blocks,
 	   "rollback releases storage allocated by the change");
-	ann_usearch_ops.destroy(backend);
+	graph_ops->destroy(backend);
 	ok(owner_is_empty(&owner), "rolled-back graph releases all memory");
 	check_plan();
 	footer();
@@ -965,12 +967,12 @@ test_growth_and_reclaim(void)
 	struct ann_hnsw_config algorithm = {8, 32, 64};
 	struct ann_config config = {2, ANN_L2, &algorithm};
 	struct ann_backend *backend = nullptr;
-	is(ann_usearch_ops.create(&config, &memory, &backend), ANN_OK,
+	is(graph_ops->create(&config, &memory, &backend), ANN_OK,
 	   "growth backend creates with HNSW options");
 	bool inserted = true;
 	for (uint64_t i = 0; i < 128; ++i) {
 		float vector[] = {(float)i, (float)(i % 3)};
-		if (insert(&ann_usearch_ops, backend, i + 1, vector) !=
+		if (insert(graph_ops, backend, i + 1, vector) !=
 		    ANN_OK) {
 			inserted = false;
 			break;
@@ -980,24 +982,24 @@ test_growth_and_reclaim(void)
 	size_t bytes = owner.bytes, blocks = owner.blocks;
 	bool reclaimed = true;
 	for (uint64_t label = 2; label <= 128; label += 2) {
-		if (ann_usearch_ops.reclaim(backend, label) != ANN_OK) {
+		if (graph_ops->reclaim(backend, label) != ANN_OK) {
 			reclaimed = false;
 			break;
 		}
 	}
 	ok(reclaimed, "reclaim 64 versions after graph growth");
 	struct ann_backend_stats stats;
-	ann_usearch_ops.stat(backend, &stats);
+	graph_ops->stat(backend, &stats);
 	ok(stats.live == 64 && stats.retired == 64 &&
 	   stats.reclaimable == 64 && owner.bytes == bytes &&
 	   owner.blocks == blocks, "reclaimed nodes remain charged");
 	float query[] = {64, 1};
 	struct ann_candidate found[2];
 	uint32_t count = 0;
-	ok(search(&ann_usearch_ops, backend, query, found, &count) == ANN_OK &&
+	ok(search(graph_ops, backend, query, found, &count) == ANN_OK &&
 	   count > 0 && found[0].label == 65 && found[0].distance == 0,
 	   "search finds exact live vector through reclaimed nodes");
-	ann_usearch_ops.destroy(backend);
+	graph_ops->destroy(backend);
 	ok(owner_is_empty(&owner), "grown graph releases every allocation");
 	check_plan();
 	footer();
@@ -1017,25 +1019,25 @@ test_shared_memtx_quota(void)
 	struct ann_memory newer_memory = ann_quota_memory_bind(&newer_owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
 	struct ann_backend *older = nullptr, *newer = nullptr;
-	is(ann_usearch_ops.create(&config, &older_memory, &older), ANN_OK,
+	is(graph_ops->create(&config, &older_memory, &older), ANN_OK,
 	   "older graph creates under memtx quota");
-	is(ann_usearch_ops.create(&config, &newer_memory, &newer), ANN_OK,
+	is(graph_ops->create(&config, &newer_memory, &newer), ANN_OK,
 	   "newer graph creates under same quota");
 	float vector[] = {1, 2};
-	is(insert(&ann_usearch_ops, older, 11, vector), ANN_OK,
+	is(insert(graph_ops, older, 11, vector), ANN_OK,
 	   "older graph grows under quota");
-	is(insert(&ann_usearch_ops, newer, 22, vector), ANN_OK,
+	is(insert(graph_ops, newer, 22, vector), ANN_OK,
 	   "newer graph grows under quota");
 	ok(quota_used(&quota) > 0 && older_owner.blocks > 0 &&
 	   newer_owner.blocks > 0, "both owners charge shared quota");
-	ann_usearch_ops.destroy(older);
+	graph_ops->destroy(older);
 	struct ann_candidate found[2];
 	uint32_t count = 0;
 	ok(older_owner.blocks == 0 &&
-	   search(&ann_usearch_ops, newer, vector, found, &count) == ANN_OK &&
+	   search(graph_ops, newer, vector, found, &count) == ANN_OK &&
 	   count == 1 && found[0].label == 22,
 	   "old graph releases charge while newer remains searchable");
-	ann_usearch_ops.destroy(newer);
+	graph_ops->destroy(newer);
 	ok(older_owner.blocks == 0 && newer_owner.blocks == 0,
 	   "both graph owners release every allocation");
 	is(quota_used(&quota), 0, "memtx quota returns to zero");
@@ -1055,16 +1057,16 @@ test_quota_exhaustion(void)
 	struct ann_memory memory = ann_quota_memory_bind(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
 	struct ann_backend *backend = nullptr;
-	is(ann_usearch_ops.create(&config, &memory, &backend), ANN_OK,
+	is(graph_ops->create(&config, &memory, &backend), ANN_OK,
 	   "quota-limited graph creates");
 	float first[] = {1, 0};
 	float second[] = {2, 0};
-	is(insert(&ann_usearch_ops, backend, 11, first), ANN_OK,
+	is(insert(graph_ops, backend, 11, first), ANN_OK,
 	   "baseline insertion succeeds");
 	size_t charged = quota_used(&quota);
 	is(quota_set(&quota, charged), (ssize_t)charged,
 	   "quota shrinks to current charge");
-	is(insert(&ann_usearch_ops, backend, 22, second), ANN_OUT_OF_MEMORY,
+	is(insert(graph_ops, backend, 22, second), ANN_OUT_OF_MEMORY,
 	   "next insertion fails at quota boundary");
 	is(quota_used(&quota), charged,
 	   "failed insertion returns temporary charges");
@@ -1072,12 +1074,12 @@ test_quota_exhaustion(void)
 	   "quota limit is restored");
 	struct ann_candidate found[2];
 	uint32_t count = 0;
-	ok(search(&ann_usearch_ops, backend, first, found, &count) == ANN_OK &&
+	ok(search(graph_ops, backend, first, found, &count) == ANN_OK &&
 	   count == 1 && found[0].label == 11,
 	   "failed insertion leaves baseline graph intact");
-	is(insert(&ann_usearch_ops, backend, 22, second), ANN_OK,
+	is(insert(graph_ops, backend, 22, second), ANN_OK,
 	   "insertion succeeds after quota restoration");
-	ann_usearch_ops.destroy(backend);
+	graph_ops->destroy(backend);
 	ok(owner.blocks == 0 && quota_used(&quota) == 0,
 	   "destruction returns every quota charge");
 	check_plan();
@@ -1100,35 +1102,35 @@ test_shared_coordinates(void)
 	size_t bytes = coordinates.bytes;
 	struct ann_config config = {2, ANN_L2, nullptr};
 	struct ann_backend *old = nullptr, *fresh = nullptr;
-	is(ann_usearch_ops.create(&config, &old_memory, &old), ANN_OK,
+	is(graph_ops->create(&config, &old_memory, &old), ANN_OK,
 	   "old graph creates");
-	is(ann_usearch_ops.create(&config, &new_memory, &fresh), ANN_OK,
+	is(graph_ops->create(&config, &new_memory, &fresh), ANN_OK,
 	   "new graph creates");
 	struct ann_backend *backends[] = {old, fresh};
 	for (auto *graph : backends) {
 		struct ann_change *change = nullptr;
-		enum ann_status status = ann_usearch_ops.prepare_shared(
+		enum ann_status status = graph_ops->prepare_shared(
 			graph, 1, vector, &change);
 		is(status, ANN_OK,
 		   "shared insertion prepares without copying coordinates");
-		is(ann_usearch_ops.apply(change, nullptr), ANN_OK,
+		is(graph_ops->apply(change, nullptr), ANN_OK,
 		   "shared insertion applies");
-		ann_usearch_ops.finish(change);
+		graph_ops->finish(change);
 	}
 	uint64_t size = 0;
-	ok(ann_usearch_ops.reclaimable(fresh, &size) == 0 && size == 1,
+	ok(graph_ops->reclaimable(fresh, &size) == 0 && size == 1,
 	   "constant-time maintenance counters describe the graph");
 	is(coordinates.bytes, bytes, "both graphs share one coordinate owner");
 	ann_vector_unref(vector);
-	ann_usearch_ops.destroy(old);
+	graph_ops->destroy(old);
 	ok(old_owner.bytes == 0 && new_owner.bytes != 0 &&
 	   coordinates.bytes == bytes,
 	   "destroying the old graph releases only its own allocations");
 	struct ann_candidate found[2];
 	uint32_t count = 0;
-	ok(search(&ann_usearch_ops, fresh, data, found, &count) == ANN_OK &&
+	ok(search(graph_ops, fresh, data, found, &count) == ANN_OK &&
 	   count == 1 && found[0].label == 1, "replacement remains searchable");
-	ann_usearch_ops.destroy(fresh);
+	graph_ops->destroy(fresh);
 	ok(owner_is_empty(&coordinates) && owner_is_empty(&new_owner) &&
 	   owner_is_empty(&old_owner),
 	   "last graph releases coordinates through their original owner");
@@ -1151,28 +1153,28 @@ test_borrowed_coordinates(enum ann_metric metric)
 	is(vector->data, packed + 1, "coordinate pointer is not copied");
 	struct ann_config config = {2, metric, nullptr};
 	struct ann_backend *backend = nullptr;
-	is(ann_usearch_ops.create(&config, &graph_memory, &backend), ANN_OK,
+	is(graph_ops->create(&config, &graph_memory, &backend), ANN_OK,
 	   "packed graph creates");
 	float first[] = {-1, -2}, next[] = {3, 1};
-	is(insert(&ann_usearch_ops, backend, 2, first), ANN_OK,
+	is(insert(graph_ops, backend, 2, first), ANN_OK,
 	   "insert a neighbor for the borrowed vector");
 	struct ann_change *change = nullptr;
-	is(ann_usearch_ops.prepare_shared(backend, 1, vector, &change), ANN_OK,
+	is(graph_ops->prepare_shared(backend, 1, vector, &change), ANN_OK,
 	   "packed insertion prepares");
-	is(ann_usearch_ops.apply(change, nullptr), ANN_OK,
+	is(graph_ops->apply(change, nullptr), ANN_OK,
 	   "packed insertion applies");
-	ann_usearch_ops.finish(change);
+	graph_ops->finish(change);
 	ann_vector_unref(vector);
 	is(external.released, 0, "graph retains the external owner");
-	is(insert(&ann_usearch_ops, backend, 3, next), ANN_OK,
+	is(insert(graph_ops, backend, 3, next), ANN_OK,
 	   "score the unaligned neighbor during insertion");
 	float query[] = {1, 2};
 	struct ann_candidate found[2];
 	uint32_t count = 0;
-	ok(search(&ann_usearch_ops, backend, query, found, &count) == ANN_OK &&
+	ok(search(graph_ops, backend, query, found, &count) == ANN_OK &&
 	   count == 2 && found[0].label == 1 && found[0].distance == 0,
 	   "search reads unaligned little-endian coordinates");
-	ann_usearch_ops.destroy(backend);
+	graph_ops->destroy(backend);
 	ok(external.released == 1 && owner_is_empty(&graphs),
 	   "last graph releases external storage exactly once");
 	check_plan();
@@ -1184,7 +1186,7 @@ test_slot_reuse(void)
 {
 	header();
 	plan(6);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
@@ -1248,7 +1250,7 @@ test_reuse_failures(bool allocation)
 {
 	header();
 	plan(3);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_hnsw_config hnsw = {2, 8, 8};
@@ -1341,10 +1343,10 @@ apply_borrowed(struct ann_backend *backend, uint64_t label,
 	struct ann_vector *vector = &owner->vector;
 	ann_vector_create(vector, packed, 2, release_borrowed);
 	struct ann_change *change;
-	fail_unless(ann_usearch_ops.prepare_shared(backend, label, vector,
-						   &change) == ANN_OK);
+	fail_unless(graph_ops->prepare_shared(backend, label, vector,
+					      &change) == ANN_OK);
 	ann_vector_unref(vector);
-	fail_unless(ann_usearch_ops.apply(change, control) == ANN_OK);
+	fail_unless(graph_ops->apply(change, control) == ANN_OK);
 	return change;
 }
 
@@ -1353,7 +1355,7 @@ test_reuse_borrowed_owner(void)
 {
 	header();
 	plan(8);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner graphs = {};
 	struct ann_memory graph_memory = owner_memory(&graphs);
 	struct borrowed_vector old_owner = {}, new_owner = {};
@@ -1459,8 +1461,8 @@ snapshot_finds(struct ann_backend *view, float coordinate, uint64_t label,
 	float query[] = {coordinate, 0};
 	struct ann_candidate found;
 	uint32_t count;
-	enum ann_status rc = ann_usearch_ops.search(view, query, &opts, &found,
-						   &count);
+	enum ann_status rc =
+		graph_ops->search(view, query, &opts, &found, &count);
 	if (rc != ANN_OK || count != 1)
 		return false;
 	bool matches = found.label == label && found.distance == 0;
@@ -1483,7 +1485,7 @@ test_concurrent_snapshot(void)
 {
 	header();
 	plan(5);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {}, views = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_memory view_memory = owner_memory(&views);
@@ -1562,8 +1564,8 @@ check_snapshot_version(struct ann_backend *view, uint64_t label,
 	float zero[] = {0, 0};
 	struct ann_candidate found[2];
 	uint32_t count = 0;
-	auto rc = ann_usearch_ops.search(view, expected != nullptr ?
-					 expected : zero, &opts, found, &count);
+	const float *query = expected != nullptr ? expected : zero;
+	auto rc = graph_ops->search(view, query, &opts, found, &count);
 	uint32_t wanted = expected != nullptr ? 1 : 0;
 	bool matches = rc == ANN_OK && count == wanted;
 	if (matches && count != 0)
@@ -1577,7 +1579,7 @@ test_snapshot_reclaim(void)
 {
 	header();
 	plan(6);
-	const struct ann_backend_ops *ops = &ann_usearch_ops;
+	const struct ann_backend_ops *ops = graph_ops;
 	struct owner owner = {};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_config config = {2, ANN_L2, nullptr};
@@ -1623,19 +1625,20 @@ test_snapshot_reclaim(void)
 	footer();
 }
 
-int
-main(void)
+static void
+test_graph(const char *name)
 {
-	plan(31);
+	header();
+	plan(29);
+	graph_ops = ann_backend_find(name);
+	fail_unless(graph_ops != nullptr);
 	test_validation();
 	test_lookup_collisions();
 	test_destroy_pending();
 	test_label_rollback();
 	test_grow_with_reclaimed_slots();
-	test_lifecycle(ann_backend_find("flat"));
-	test_lifecycle(&ann_usearch_ops);
-	test_filtered_topk(ann_backend_find("flat"));
-	test_filtered_topk(&ann_usearch_ops);
+	test_lifecycle(graph_ops);
+	test_filtered_topk(graph_ops);
 	test_ranked_topk();
 	test_exhaustive_ordered_search();
 	test_failed_insert();
@@ -1658,5 +1661,17 @@ main(void)
 	test_reuse_borrowed_owner();
 	test_snapshot_reclaim();
 	test_concurrent_snapshot();
+	check_plan();
+	footer();
+}
+
+int
+main(void)
+{
+	plan(4);
+	test_lifecycle(ann_backend_find("flat"));
+	test_filtered_topk(ann_backend_find("flat"));
+	test_graph("usearch");
+	test_graph("hgraph");
 	return check_plan();
 }

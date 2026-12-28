@@ -1027,11 +1027,11 @@ test_backend_contract(const char *backend_name)
 }
 
 static void
-test_snapshot_api(void)
+test_snapshot_api(const char *backend_name)
 {
 	header();
 	plan(14);
-	const struct ann_backend_ops *ops = ann_backend_find("usearch");
+	const struct ann_backend_ops *ops = ann_backend_find(backend_name);
 	struct owner owner = {0}, views = {0};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_memory view_memory = owner_memory(&views);
@@ -1108,11 +1108,11 @@ search_work_clock(void *ctx)
 }
 
 static void
-test_snapshot_lifetime(void)
+test_snapshot_lifetime(const char *backend_name)
 {
 	header();
 	plan(8);
-	const struct ann_backend_ops *ops = ann_backend_find("usearch");
+	const struct ann_backend_ops *ops = ann_backend_find(backend_name);
 	struct owner owner = {0}, views = {0};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_memory view_memory = owner_memory(&views);
@@ -1183,11 +1183,11 @@ test_snapshot_lifetime(void)
 }
 
 static void
-test_snapshot_write_failure(void)
+test_snapshot_write_failure(const char *backend_name)
 {
 	header();
 	plan(3);
-	const struct ann_backend_ops *ops = ann_backend_find("usearch");
+	const struct ann_backend_ops *ops = ann_backend_find(backend_name);
 	struct owner owner = {0}, views = {0};
 	struct ann_memory memory = owner_memory(&owner);
 	struct ann_memory view_memory = owner_memory(&views);
@@ -1248,7 +1248,7 @@ test_snapshot_write_failure(void)
 int
 main(void)
 {
-	plan(19);
+	plan(24);
 	test_numeric();
 	test_search_control();
 	test_validation();
@@ -1259,14 +1259,19 @@ main(void)
 	test_lifecycle();
 	test_control("flat");
 	test_control("usearch");
+	test_control("hgraph");
 	test_metric_search();
 	test_flat_top_k();
 	test_pending_change();
 	test_failure();
 	test_backend_contract("flat");
 	test_backend_contract("usearch");
-	test_snapshot_api();
-	test_snapshot_lifetime();
-	test_snapshot_write_failure();
+	test_backend_contract("hgraph");
+	test_snapshot_api("usearch");
+	test_snapshot_api("hgraph");
+	test_snapshot_lifetime("usearch");
+	test_snapshot_lifetime("hgraph");
+	test_snapshot_write_failure("usearch");
+	test_snapshot_write_failure("hgraph");
 	return check_plan();
 }

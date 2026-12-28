@@ -10,6 +10,7 @@
 #include "transactional_ram_index.hpp"
 
 #include <usearch/utilities/types.hpp>
+#include <vsag/src/algorithm/hgraph/hgraph.h>
 
 #include <algorithm>
 #include <array>
@@ -100,6 +101,10 @@ struct AnnUsearchValue {
 	}
 };
 
+/*
+ * The USearch walk and VSAG HGraph share graph rows and the adapter's
+ * label, visibility and quota management. Only HGraph uses route layers.
+ */
 using AnnGraphAllocator = AnnUsearchAllocator<std::byte>;
 using AnnGraph = usearch::transactional_ram_index<AnnUsearchValue, uint64_t,
 	uint32_t, double, AnnGraphAllocator>;
@@ -138,6 +143,8 @@ struct ann_change {
 	bool reused;
 	/** Graph before an applied insertion or replacement. */
 	std::optional<AnnGraph::snapshot_t> savepoint;
+	/** Routing metadata matching the saved rows. */
+	std::optional<vsag::HGraph<AnnGraph>> old_hgraph;
 };
 
 /** One working generation or a pinned snapshot of its graph. */
@@ -152,6 +159,8 @@ struct ann_backend {
 	std::optional<AnnGraph> graph;
 	/** Immutable root borrowed by readers without taking references. */
 	std::optional<AnnGraph::snapshot_t> view;
+	/** Layered routing state, absent for the USearch walk. */
+	std::optional<vsag::HGraph<AnnGraph>> hgraph;
 	/** Last issued snapshot ID on the writer, or this view's own ID. */
 	uint64_t snapshot_id = 0;
 	/** Slot-indexed reclamation state and free list. */
@@ -305,26 +314,38 @@ struct ann_usearch_metric {
 		reset(ann_coordinate_ref{value.vector->data, true});
 	}
 
-	/** Score one member of the native batch using the shared budget. */
-	usearch::metric_staging_t
-	push(const AnnUsearchValue &value) noexcept
+	/** Score one vector with the same numeric contract for both walks. */
+	bool
+	distance(const AnnUsearchValue &value, double &out) noexcept
 	{
-		if (count == distances.size() || state.status != ANN_OK)
-			return usearch::metric_staging_t::refused_k;
 		const void *data = value.vector->data;
 		if (config.metric == ANN_COSINE) {
 			/* Both search and construction validate first. */
 			state.status = ann_distance_cosine_validated(
 				query.data, query.packed, data, true,
-				config.dimension, state.control,
-				&distances[count]);
+				config.dimension, state.control, &out);
 		} else {
 			state.status = ann_distance_raw(
 				query.data, query.packed, data, true,
-				config.dimension, config.metric, state.control,
-				&distances[count]);
+				config.dimension, config.metric,
+				state.control, &out);
 		}
-		if (state.status != ANN_OK)
+		return state.status == ANN_OK;
+	}
+
+	/** HGraph scores one candidate at a time. */
+	bool
+	score(const AnnUsearchValue &value, double &out) noexcept
+	{
+		return state.check(true) && distance(value, out);
+	}
+
+	/** Score one member of the native batch using the shared budget. */
+	usearch::metric_staging_t
+	push(const AnnUsearchValue &value) noexcept
+	{
+		if (count == distances.size() || state.status != ANN_OK ||
+		    !distance(value, distances[count]))
 			return usearch::metric_staging_t::refused_k;
 		++count;
 		return usearch::metric_staging_t::staged_k;
@@ -389,6 +410,17 @@ ann_usearch_create(const struct ann_config *config,
 	return ANN_OK;
 }
 
+static enum ann_status
+ann_hgraph_create(const struct ann_config *config,
+		  const struct ann_memory *memory, struct ann_backend **out)
+{
+	enum ann_status status = ann_usearch_create(config, memory, out);
+	if (status == ANN_OK)
+		(*out)->hgraph.emplace(2 * (*out)->options.connectivity,
+				       (*out)->options.expansion_add);
+	return status;
+}
+
 /** Release the completed change and its savepoint. */
 static void
 ann_usearch_finish(struct ann_change *change);
@@ -426,6 +458,7 @@ ann_usearch_snapshot(struct ann_backend *backend,
 	auto *view = new(storage)
 		ann_backend(backend->config, *memory, backend->options);
 	view->view.emplace(backend->graph->snapshot());
+	view->hgraph = backend->hgraph;
 	view->snapshot_id = ++backend->snapshot_id;
 	*out = view;
 	return ANN_OK;
@@ -580,9 +613,17 @@ ann_usearch_apply(struct ann_change *change,
 		expansion,
 		{ann_usearch_control::poll, &state},
 	};
-	const status_t result = backend->graph->write(
-		change->slot, change->label, std::move(value), metric, scratch,
-		options);
+	auto hgraph = backend->hgraph;
+	status_t result;
+	if (hgraph) {
+		result = hgraph->Add(*backend->graph, change->slot,
+				     change->label, std::move(value),
+				     metric, scratch);
+	} else {
+		result = backend->graph->write(change->slot, change->label,
+					       std::move(value), metric,
+					       scratch, options);
+	}
 	if (result != status_t::success_k)
 		return ann_usearch_status(result, state);
 	if (!state.check(false)) {
@@ -595,6 +636,8 @@ ann_usearch_apply(struct ann_change *change,
 	 * together without allocating or yielding.
 	 */
 	change->savepoint.emplace(std::move(savepoint));
+	change->old_hgraph = backend->hgraph;
+	backend->hgraph = hgraph;
 	*entry = {AnnGraph::missing_k, false};
 	ann_usearch_lookup_insert(backend->lookup, backend->lookup_capacity,
 				  change->label, change->slot);
@@ -642,6 +685,7 @@ ann_usearch_rollback(struct ann_change *change)
 		ann_usearch_lookup_erase(backend, at);
 		--backend->live_count;
 		backend->graph->restore(*change->savepoint);
+		backend->hgraph = change->old_hgraph;
 	}
 	if (change->reused)
 		ann_usearch_release_slot(backend, change->slot);
@@ -827,9 +871,16 @@ ann_usearch_search(struct ann_backend *backend, const float *query,
 		ann_usearch_offer(out, count, limit, candidate, *algorithm);
 		return !exhaustive;
 	};
-	const status_t result = graph.search(
-		ann_coordinate_ref{query, false}, limit, metric, scratch,
-		options, predicate);
+	struct ann_coordinate_ref key = {query, false};
+	status_t result;
+	if (backend->hgraph) {
+		result = backend->hgraph->KnnSearch(graph, key, limit,
+						    width, metric, scratch,
+						    predicate);
+	} else {
+		result = graph.search(key, limit, metric, scratch, options,
+				      predicate);
+	}
 	if (opts->stats != nullptr) {
 		*opts->stats = {
 			scratch.telemetry.computed_distances,
@@ -858,7 +909,7 @@ ann_usearch_stat(const struct ann_backend *backend,
 		 struct ann_backend_stats *out)
 {
 	memset(out, 0, sizeof(*out));
-	out->graph_layers = 1;
+	out->graph_layers = backend->hgraph ? backend->hgraph->layers() : 1;
 	if (backend->graph) {
 		out->capacity = backend->capacity;
 		out->live = backend->live_count;
@@ -873,6 +924,14 @@ ann_usearch_stat(const struct ann_backend *backend,
 
 extern "C" const struct ann_backend_ops ann_usearch_ops = {
 	"usearch", ann_usearch_create, ann_usearch_destroy,
+	ann_usearch_reserve, ann_usearch_prepare_shared,
+	ann_usearch_contains, ann_usearch_reclaimable, ann_usearch_apply,
+	ann_usearch_rollback, ann_usearch_finish, ann_usearch_reclaim,
+	ann_usearch_search, ann_usearch_stat, ann_usearch_snapshot,
+};
+
+extern "C" const struct ann_backend_ops ann_hgraph_ops = {
+	"hgraph", ann_hgraph_create, ann_usearch_destroy,
 	ann_usearch_reserve, ann_usearch_prepare_shared,
 	ann_usearch_contains, ann_usearch_reclaimable, ann_usearch_apply,
 	ann_usearch_rollback, ann_usearch_finish, ann_usearch_reclaim,

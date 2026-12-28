@@ -23,5 +23,7 @@ ann_backend_find(const char *name)
 #endif
 	if (strcmp(name, ann_usearch_ops.name) == 0)
 		return &ann_usearch_ops;
+	if (strcmp(name, ann_hgraph_ops.name) == 0)
+		return &ann_hgraph_ops;
 	return NULL;
 }

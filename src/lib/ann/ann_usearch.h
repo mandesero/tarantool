@@ -14,6 +14,9 @@ extern "C" {
 /** Isolated USearch implementation of the C backend contract. */
 extern const struct ann_backend_ops ann_usearch_ops;
 
+/** VSAG HGraph on the same transactional graph storage. */
+extern const struct ann_backend_ops ann_hgraph_ops;
+
 #if defined(__cplusplus)
 }
 #endif

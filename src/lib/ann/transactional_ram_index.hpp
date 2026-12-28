@@ -386,6 +386,29 @@ struct transactional_ram_index {
             return {{&row.entry->key, &row.entry->value}, status_t::success_k};
         }
 
+        /** Borrow the row's link data until the next change to this root. */
+        compat::span<node_id_t const> links(node_id_t node) const noexcept {
+            return row_(node).neighbors;
+        }
+
+        /** Replace just the links in a private root, retaining the payload. */
+        status_t stage_links(node_id_t node, compat::span<node_id_t const> links) noexcept {
+            return stage_row_(*this, node, *row_(node).entry, links);
+        }
+
+        /** Install a fresh entry in a private root. Fill its payload before publication.
+         *  On failure the caller discards the entire private root. */
+        expected<value_t*> stage_node(node_id_t node, key_t key, compat::span<node_id_t const> links) noexcept {
+            assert(node <= size_ && node != missing_k);
+            entry_t* entry = allocate_<entry_t>(allocator_, key);
+            if (!entry) return {nullptr, status_t::bad_alloc_k};
+            status_t const stored = stage_row_(*this, node, *entry, links);
+            release_entry_(entry, allocator_);
+            if (failed(stored)) return {nullptr, stored};
+            if (node == size_) ++size_;
+            return {&entry->value, status_t::success_k};
+        }
+
         /** Borrow the payload for a selector's admitted node ID. */
         value_t const& published_value_of(node_id_t node) const noexcept { return row_(node).entry->value; }
 
@@ -523,7 +546,7 @@ struct transactional_ram_index {
             for (scored_node_t const& selected : context.selected_neighbors)
                 candidates.push_back_reserved(selected.node_id);
         }
-        return stage_row_(staged, neighbor, *row.entry, candidates);
+        return staged.stage_links(neighbor, candidates);
     }
 
   public:
@@ -561,11 +584,8 @@ struct transactional_ram_index {
             context.reverse_ids.push_back_reserved(selected.node_id);
 
         snapshot_t staged {published_graph_};
-        entry_t* entry = allocate_<entry_t>(staged.allocator_, key);
-        if (!entry) return status_t::bad_alloc_k;
-        status_t const stored = stage_row_(staged, node, *entry, context.reverse_ids);
-        release_entry_(entry, staged.allocator_);
-        if (failed(stored)) return stored;
+        auto const payload = staged.stage_node(node, key, context.reverse_ids);
+        if (failed(payload.status)) return payload.status;
 
         pending_value_t const pending {staged, node, value};
         for (node_id_t neighbor : context.reverse_ids)
@@ -573,8 +593,7 @@ struct transactional_ram_index {
                 failed(linked))
                 return linked;
         if (scoring.stopped()) return scoring.status;
-        entry->value = std::move(value);
-        if (node == staged.size_) ++staged.size_;
+        *payload.value = std::move(value);
         published_graph_ = std::move(staged);
         return status_t::success_k;
     }
