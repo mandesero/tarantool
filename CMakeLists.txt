@@ -857,6 +857,8 @@ add_dependencies(build_bundled_libs cdt)
 #
 
 include(BuildUSearch)
+install(FILES "${PROJECT_SOURCE_DIR}/third_party/vsag/LICENSE"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/tarantool/licenses RENAME vsag)
 include(BuildMisc)
 libmisc_build()
 add_dependencies(build_bundled_libs misc)

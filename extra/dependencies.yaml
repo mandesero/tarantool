@@ -35,6 +35,8 @@ dependencies:
     version: 2022a
   - name: USearch
     version: 840374af1a1dd5d411826bc62fdfe5ef6e41e1de
+  - name: VSAG
+    version: e18db3eb05b645b26a122c34196bd1af58a1c778
   - name: xxHash
     version: 0.8.0
   - name: zlib

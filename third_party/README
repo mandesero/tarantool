@@ -81,3 +81,20 @@ can search their own node storage.
 Copy any newly required headers with their original paths and attribution.
 Update the revision here and in extra/dependencies.yaml. Check that CMake
 configures in packpack/packpack:centos-7 and with a current C++20 compiler.
+
+How to update VSAG
+==================
+
+Import the HGraph sources from github.com/antgroup/vsag. The upstream
+base is v1.1.0 at e18db3eb05b645b26a122c34196bd1af58a1c778.
+Copy these files into third_party/vsag with their paths intact:
+
+    LICENSE
+    src/algorithm/hgraph/hgraph.h
+    src/algorithm/hgraph/hgraph.cpp
+    src/algorithm/hgraph/hgraph_build.cpp
+    src/algorithm/hgraph/hgraph_search.cpp
+    src/impl/pruning_strategy.cpp
+    src/impl/searcher/basic_searcher.cpp
+
+Update the revision here and in extra/dependencies.yaml.
